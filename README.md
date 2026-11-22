@@ -72,3 +72,15 @@ Main variations loop their assigned range and can switch on the next downbeat. I
 The recorder stores MIDI pitch, velocity, timing and note length at 960 ticks per beat. Select **Drums** to see the built-in kit guide beside the recording controls. MIDI notes 35–36 play kick, 38 and 40 play snare, and other notes, including 42, play hi-hat. Record bass against C. Playback transposes it to the detected root and adjusts the source major third and perfect fifth to fit the chord. The built-in bass is monophonic.
 
 **Arrange** shows the track lanes, clips, bar/beat grid, selected section range, and live playhead. Drag across the grid or use the bar selectors to assign a section or choose where to record.
+
+## Embedded React transport
+
+The macOS build enables the React transport by default. Building it requires Node.js 20.19+ or 22.12+ and npm. CMake installs pinned dependencies using the lockfile, builds the production bundle, and embeds its HTML, JavaScript, and CSS in the executable. Runtime requires no development server. Pass `-DKEYS_WEB_UI=OFF` to build the native interface without Node.js or WebKit.
+
+On the React-enabled build, Keys opens in **React Arrange**. It shares the current style, recording session, and transport with the native workspace. Click **Native UI** to switch, or **MIDI Setup** to configure MIDI Learn and laptop shortcuts. Click **React UI** to return. Launch with `--native-ui` to start with native Arrange.
+
+React Arrange supports track arming, recording and count-in, range selection, section assignment, overlapping markers, real MIDI clips, adding bars, opening and saving styles, zoom, and a read-only piano roll. The horizontal scroll surface is shared by the timeline and editor. The web playhead follows bar and beat notifications from the native engine.
+
+The JUCE native function `keysRequest(1, request)` accepts `getState`, `command` (one of the existing ten arranger actions), and `shortcut` (an ASCII key code and a repeat flag). The function replies with `{ ok, state? , error? }`. A successful `getState` includes the versioned transport snapshot. The `keys.transport.v1` event publishes changed snapshots with a monotonic revision, BPM, bar/beat, play and record status, active/selected/queued sections, errors, and shortcut assignments. Transport snapshots exclude track data, style content, and incoming MIDI events. `getArrangement` returns the initial style and editor metadata. `keys.arrangement.v1` carries style data only after the project changes, and `keys.editor.v1` carries small changes such as range, armed track, and file status. Arrangement requests use the same versioned function and native file dialogs. The existing message-thread timer observes native state changes, and idle with no selected input requires no timer. Closing React destroys the browser session.
+
+JUCE serves the embedded assets from its resource-provider origin. The WebView restricts navigation to its own document and registers the bridge only for the bundled frontend. Bridge commands use the same C++ handlers as the native buttons. The audio callback, MIDI callback, and scheduler remain independent of the browser.

@@ -4,6 +4,28 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(KEYS_BUILD_APP "Build the Keys desktop application" ON)
+option(KEYS_BUILD_SCHEDULER_TESTS "Build the headless hybrid scheduler tests" OFF)
+
+if(KEYS_BUILD_SCHEDULER_TESTS)
+    enable_testing()
+    add_executable(KeysSchedulerTests
+        src/session/LaunchScheduler.cpp
+        tests/LaunchSchedulerTests.cpp)
+    target_include_directories(KeysSchedulerTests PRIVATE src)
+    add_test(NAME KeysSchedulerTests COMMAND KeysSchedulerTests)
+endif()
+
+option(KEYS_BUILD_PROJECT_TESTS "Build the headless project and legacy compatibility tests" OFF)
+
+option(KEYS_BUILD_ENGINE_TESTS "Build the headless native multitrack engine tests" OFF)
+
+option(KEYS_BUILD_MIDI_EDIT_TESTS "Build the headless MIDI editing and playback handoff tests" OFF)
+
+if(NOT KEYS_BUILD_APP AND NOT KEYS_BUILD_PROJECT_TESTS AND NOT KEYS_BUILD_ENGINE_TESTS AND NOT KEYS_BUILD_MIDI_EDIT_TESTS)
+    return()
+endif()
+
 include(FetchContent)
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
@@ -13,9 +35,126 @@ FetchContent_Declare(JUCE
     URL_HASH SHA256=dec1a8baee5aaec4502b717a421b850e257ab7e9c2efd03766185ec1957cf102)
 FetchContent_MakeAvailable(JUCE)
 
+if(KEYS_BUILD_PROJECT_TESTS)
+    enable_testing()
+    add_executable(KeysProjectTests
+        src/project/ProjectDocument.cpp
+        src/project/ProjectFile.cpp
+        src/project/LegacyStyleAdapter.cpp
+        src/session/LaunchScheduler.cpp
+        src/Arranger.cpp
+        tests/ProjectSchedulerFixture.cpp
+        tests/ProjectTests.cpp)
+    target_include_directories(KeysProjectTests PRIVATE src)
+    target_compile_definitions(KeysProjectTests PRIVATE JUCE_USE_CURL=0)
+    target_link_libraries(KeysProjectTests PRIVATE juce::juce_audio_devices juce::juce_recommended_config_flags)
+    add_test(NAME KeysProjectTests COMMAND KeysProjectTests)
+endif()
+
+if(KEYS_BUILD_ENGINE_TESTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(KeysEngineTests
+        src/engine/AudioEngine.cpp
+        src/engine/RenderPlan.cpp
+        src/engine/TrackEdits.cpp
+        src/project/ProjectDocument.cpp
+        src/project/ProjectFile.cpp
+        src/project/LegacyStyleAdapter.cpp
+        src/session/LaunchScheduler.cpp
+        src/Arranger.cpp
+        tests/EngineTests.cpp
+        tests/EngineBenchmark.cpp)
+    target_include_directories(KeysEngineTests PRIVATE src)
+    target_compile_definitions(KeysEngineTests PRIVATE JUCE_USE_CURL=0)
+    target_link_libraries(KeysEngineTests PRIVATE juce::juce_audio_devices juce::juce_recommended_config_flags Threads::Threads)
+    add_test(NAME KeysEngineTests COMMAND KeysEngineTests)
+endif()
+
+if(KEYS_BUILD_MIDI_EDIT_TESTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(KeysMidiEditTests
+        src/editing/MidiRevisionPlayer.cpp
+        src/project/MidiEditService.cpp
+        src/project/TakeCommitter.cpp
+        src/project/ProjectDocument.cpp
+        src/project/ProjectFile.cpp
+        src/project/LegacyStyleAdapter.cpp
+        src/engine/AudioEngine.cpp
+        src/engine/RenderPlan.cpp
+        tests/MidiEditTests.cpp)
+    target_include_directories(KeysMidiEditTests PRIVATE src)
+    target_compile_definitions(KeysMidiEditTests PRIVATE JUCE_USE_CURL=0)
+    target_link_libraries(KeysMidiEditTests PRIVATE juce::juce_audio_devices juce::juce_recommended_config_flags Threads::Threads)
+    add_test(NAME KeysMidiEditTests COMMAND KeysMidiEditTests)
+endif()
+
+if(NOT KEYS_BUILD_APP)
+    return()
+endif()
+
+
+option(KEYS_WEB_UI "Build the embedded React transport (requires Node.js and npm)" ${APPLE})
 juce_add_gui_app(MidiArranger PRODUCT_NAME "MIDI Arranger"
+    NEEDS_WEB_BROWSER ${KEYS_WEB_UI}
     BUNDLE_ID com.midiarranger.desktop)
 target_sources(MidiArranger PRIVATE src/Main.cpp src/Arranger.cpp)
-target_compile_definitions(MidiArranger PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_compile_definitions(MidiArranger PRIVATE
+    KEYS_WEB_UI=$<BOOL:${KEYS_WEB_UI}>
+    JUCE_WEB_BROWSER=$<BOOL:${KEYS_WEB_UI}>
+    JUCE_USE_CURL=0)
 target_link_libraries(MidiArranger PRIVATE
     juce::juce_gui_basics juce::juce_audio_devices juce::juce_recommended_config_flags)
+
+
+if(KEYS_WEB_UI)
+    find_program(KEYS_NODE_EXECUTABLE NAMES node REQUIRED)
+    find_program(KEYS_NPM_EXECUTABLE NAMES npm npm.cmd REQUIRED)
+    set(KEYS_NPM_CACHE "${CMAKE_CURRENT_BINARY_DIR}/npm-cache" CACHE PATH "npm build cache for Keys")
+    set(frontend_source "${CMAKE_CURRENT_SOURCE_DIR}/frontend")
+    set(frontend_build "${CMAKE_CURRENT_BINARY_DIR}/frontend")
+    set(frontend_stamp "${frontend_build}/npm-ci.stamp")
+    set(web_assets "${frontend_build}/KeysWebAssets.h")
+    file(MAKE_DIRECTORY "${frontend_build}")
+
+    add_custom_command(OUTPUT "${frontend_stamp}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${frontend_source}/package.json" "${frontend_source}/package-lock.json" "${frontend_build}"
+        COMMAND "${KEYS_NPM_EXECUTABLE}" ci --cache "${KEYS_NPM_CACHE}" --ignore-scripts --no-audit --no-fund
+        COMMAND "${CMAKE_COMMAND}" -E touch "${frontend_stamp}"
+        DEPENDS "${frontend_source}/package.json" "${frontend_source}/package-lock.json"
+        WORKING_DIRECTORY "${frontend_build}"
+        COMMENT "Installing pinned frontend build dependencies"
+        VERBATIM)
+
+    file(GLOB_RECURSE frontend_sources CONFIGURE_DEPENDS "${frontend_source}/src/*")
+    set(juce_frontend "${juce_SOURCE_DIR}/modules/juce_gui_extra/native/javascript/index.js")
+    add_custom_command(OUTPUT "${web_assets}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory "${frontend_source}/src" "${frontend_build}/src"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${frontend_source}/index.html" "${frontend_source}/tsconfig.json"
+            "${frontend_source}/vite.config.mjs" "${frontend_build}"
+        COMMAND "${CMAKE_COMMAND}" -E env "KEYS_JUCE_FRONTEND=${juce_frontend}"
+            "${KEYS_NPM_EXECUTABLE}" run build
+        COMMAND "${KEYS_NODE_EXECUTABLE}" "${frontend_source}/embed.mjs" "${frontend_build}/dist" "${web_assets}"
+        DEPENDS "${frontend_stamp}" ${frontend_sources}
+            "${frontend_source}/index.html" "${frontend_source}/tsconfig.json"
+            "${frontend_source}/vite.config.mjs" "${frontend_source}/embed.mjs" "${juce_frontend}"
+        WORKING_DIRECTORY "${frontend_build}"
+        COMMENT "Building and embedding the React transport"
+        VERBATIM)
+
+    target_sources(MidiArranger PRIVATE "${web_assets}"
+        src/Composition.cpp
+        src/project/ProjectDocument.cpp
+        src/project/ProjectFile.cpp
+        src/project/LegacyStyleAdapter.cpp
+        src/project/MidiEditService.cpp
+        src/editing/MidiRevisionPlayer.cpp
+        src/engine/TrackEdits.cpp
+        src/engine/AudioEngine.cpp
+        src/engine/RenderPlan.cpp)
+    target_include_directories(MidiArranger PRIVATE src "${frontend_build}")
+    target_link_libraries(MidiArranger PRIVATE juce::juce_gui_extra)
+endif()

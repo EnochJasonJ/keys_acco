@@ -1,0 +1,203 @@
+import { useEffect, useRef, useState } from 'react';
+import { compositionRequest, subscribeComposition, subscribePlayhead } from './compositionBridge';
+import type { Action, ClipTarget, CompositionState } from './compositionBridge';
+import { PianoEditor } from './PianoEditor';
+import { Icon } from './Icon';
+import './composition.css';
+
+const grids = [960, 480, 240, 120, 60];
+const clipBars = [1, 2, 4, 8, 16];
+const shortcut = (target: EventTarget | null) => target instanceof Element && target.closest('input, select, textarea, [contenteditable]');
+
+export function CompositionView({ close }: { close: () => void }) {
+  const [state, setState] = useState<CompositionState>();
+  const [error, setError] = useState('');
+  const [tool, setTool] = useState<'pointer' | 'pencil'>('pencil');
+  const [snap, setSnap] = useState(true);
+  const [grid, setGrid] = useState(240);
+  const [zoom, setZoom] = useState(0.12);
+  const [selected, setSelected] = useState(new Set<number>());
+  const [instrument, setInstrument] = useState<'bass' | 'drums'>('bass');
+  const [bars, setBars] = useState(2);
+  const [playing, setPlaying] = useState(false);
+  const [discard, setDiscard] = useState<'new' | 'open'>();
+  const [submitting, setSubmitting] = useState(false);
+  const sent = useRef(false);
+  const cursor = useRef(0);
+  const current = useRef<CompositionState | undefined>(undefined);
+  const live = useRef(true);
+
+  function receive(next: CompositionState) {
+    if (!live.current || (current.current && next.revision <= current.current.revision)) return;
+    const switched = next.epoch !== current.current?.epoch || next.clip?.id !== current.current?.clip?.id;
+    current.current = next;
+    setState(next);
+    setPlaying(next.playing);
+    if (switched) { setSelected(new Set()); cursor.current = 0; }
+    else {
+      const existing = new Set(next.clip?.notes.map(note => note[0]));
+      setSelected(previous => new Set([...previous].filter(id => existing.has(id))));
+    }
+  }
+
+  useEffect(() => {
+    live.current = true;
+    const unsubscribe = subscribeComposition(receive);
+    const stopWatching = subscribePlayhead(setPlaying);
+    void compositionRequest({ action: 'get' }).then(result => receive(result.state))
+      .catch(reason => { if (live.current) setError(String(reason.message ?? reason)); });
+    return () => { live.current = false; unsubscribe(); stopWatching(); };
+  }, []);
+
+  async function send(action: Action, expected?: ClipTarget) {
+    if (sent.current && action.action !== 'stop') return;
+    const project = current.current;
+    if (!project) return;
+    const clip = expected ?? project.clip;
+    const target = clip ? { id: clip.id, content: clip.content, revision: clip.revision } : undefined;
+    sent.current = true;
+    setSubmitting(true);
+    setError('');
+    try {
+      const result = await compositionRequest(action, project.epoch, target);
+      if (!live.current) return;
+      receive(result.state);
+      if (!result.ok) setError(result.error || 'Keys could not apply the change');
+    } catch (reason) {
+      if (live.current) setError(String((reason as Error).message ?? reason));
+    } finally {
+      sent.current = false;
+      if (live.current) setSubmitting(false);
+    }
+  }
+
+  const clip = state?.clip;
+  const ids = [...selected];
+  const disabled = !state || state.busy || submitting;
+  const noteDisabled = disabled || !clip || ids.length === 0;
+  const launch = () => void send({ action: playing ? 'stop' : 'play' });
+  const ask = (action: 'new' | 'open') => state?.dirty ? setDiscard(action) : void send({ action });
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || shortcut(event.target)) return;
+      const meta = event.metaKey || event.ctrlKey;
+      const key = event.key.toLowerCase();
+      let action: Action | undefined;
+      if (meta && key === 's') action = { action: event.shiftKey ? 'saveAs' : 'save' };
+      else if (meta && key === 'z') action = { action: event.shiftKey ? 'redo' : 'undo' };
+      else if (meta && key === 'y') action = { action: 'redo' };
+      else if (clip && meta && key === 'a') setSelected(new Set(clip.notes.map(note => note[0])));
+      else if (clip && meta && key === 'v') action = { action: 'paste', tick: cursor.current };
+      else if (clip && ids.length && meta && key === 'c') action = { action: 'copy', ids };
+      else if (clip && ids.length && meta && key === 'x') action = { action: 'cut', ids };
+      else if (clip && ids.length && meta && key === 'd') action = { action: 'duplicate', ids, grid: snap ? grid : 1 };
+      else if (clip && ids.length && !meta && (key === 'delete' || key === 'backspace')) action = { action: 'delete', ids };
+      else if (clip && ids.length && !meta && key === 'q') action = { action: 'quantize', ids, grid };
+      else if (!meta && key === 'v') setTool('pointer');
+      else if (!meta && key === 'p') setTool('pencil');
+      else if (!meta && key === 'g') setSnap(!snap);
+      else if (!meta && key === 'escape') setSelected(new Set());
+      else if (clip && key === ' ' && !event.repeat) action = { action: playing ? 'stop' : 'play' };
+      else return;
+      event.preventDefault();
+      if (action) void send(action);
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  return <main className="composition">
+    <header className="comp-top">
+      <button onClick={() => { void send({ action: 'stop' }); close(); }}>Live Arranger</button>
+      <div className="comp-group">
+        <button onClick={() => ask('new')} disabled={disabled}>New</button>
+        <button onClick={() => ask('open')} disabled={disabled}><Icon name="folder" /> Open</button>
+        <button onClick={() => void send({ action: 'save' })} disabled={disabled} title="Save (⌘S)"><Icon name="save" /> Save</button>
+        <button onClick={() => void send({ action: 'saveAs' })} disabled={disabled}>Save As</button>
+      </div>
+      <h2>{state?.title ?? 'MIDI project'}{state?.dirty && <span title="Unsaved changes"> *</span>}</h2>
+      <button className="comp-playing" aria-pressed={playing} disabled={!clip || (disabled && !playing)} onClick={launch}>
+        <Icon name={playing ? 'stop' : 'play'} /> {playing ? 'Stop preview' : 'Play clip'}
+      </button>
+    </header>
+    {discard && <div className="comp-notice" role="alert">
+      <span>This project has unsaved changes.</span>
+      <button onClick={() => setDiscard(undefined)}>Keep editing</button>
+      <button onClick={() => { const action = discard; setDiscard(undefined); void send({ action, discard: true }); }}>Discard changes</button>
+    </div>}
+    {(error || state?.fileError) && <p className="comp-notice" role="alert">{error || state?.fileError}</p>}
+    <div className="comp-workspace">
+      <aside className="comp-sidebar">
+        <h3>Tracks</h3>
+        <div className="comp-add">
+          <select aria-label="Instrument" value={instrument} onChange={event => setInstrument(event.target.value as 'bass' | 'drums')}>
+            <option value="bass">Bass</option><option value="drums">Drums</option>
+          </select>
+          <button disabled={disabled} onClick={() => void send({ action: 'track', instrument })}><Icon name="plus" /> Track</button>
+        </div>
+        <div className="comp-list">
+          {state?.tracks.map(track => <button key={track.id} aria-pressed={track.id === state.track} disabled={disabled}
+            onClick={() => void send({ action: 'select', track: track.id })}>
+            <Icon name={track.instrument === 'Drums' ? 'drums' : 'bass'} /> <span>{track.name}</span>
+          </button>)}
+        </div>
+        <h3>Clips</h3>
+        <div className="comp-add">
+          <select aria-label="Clip length" value={bars} onChange={event => setBars(Number(event.target.value))}>
+            {clipBars.map(value => <option key={value} value={value}>{value} {value === 1 ? 'bar' : 'bars'}</option>)}
+          </select>
+          <button disabled={disabled || !state?.track} onClick={() => void send({ action: 'clip', bars })}><Icon name="plus" /> Clip</button>
+        </div>
+        <div className="comp-list">
+          {state?.clips.map(entry => <button key={entry.placement} aria-pressed={entry.id === clip?.id} disabled={disabled}
+            onClick={() => void send({ action: 'select', track: state.track, clip: entry.id })}>
+            <span>{entry.name}</span><small>{entry.linked ? 'Linked · ' : ''}Bar {Math.floor(entry.start / 3840) + 1}</small>
+          </button>)}
+        </div>
+        {clip && <div className="comp-clip-links">
+          <button onClick={() => void send({ action: 'link' })} disabled={disabled}>Add linked copy</button>
+          {state?.clips.some(item => item.id === clip.id && item.linked) &&
+            <button onClick={() => void send({ action: 'independent' })} disabled={disabled}>Make independent</button>}
+        </div>}
+      </aside>
+      <section className="comp-editor" aria-label="Editable piano roll">
+        <div className="comp-tools">
+          <div className="comp-group">
+            <button aria-pressed={tool === 'pointer'} onClick={() => setTool('pointer')} title="Pointer (V)"><Icon name="pointer" /> Pointer</button>
+            <button aria-pressed={tool === 'pencil'} onClick={() => setTool('pencil')} title="Pencil (P)"><Icon name="pencil" /> Pencil</button>
+          </div>
+          <div className="comp-group">
+            <button disabled={disabled || !state?.canUndo} onClick={() => void send({ action: 'undo' })}>Undo</button>
+            <button disabled={disabled || !state?.canRedo} onClick={() => void send({ action: 'redo' })}>Redo</button>
+          </div>
+          <div className="comp-group">
+            {(['copy', 'cut', 'paste', 'duplicate', 'delete'] as const).map(action => <button key={action}
+              disabled={action === 'paste' ? disabled || !clip || !state?.clipboard : noteDisabled}
+              onClick={() => void send(action === 'paste' ? { action, tick: cursor.current } : { action, ids, grid: snap ? grid : 1 })}>
+              {action[0].toUpperCase() + action.slice(1)}
+            </button>)}
+          </div>
+          <div className="comp-group">
+            <button aria-pressed={snap} onClick={() => setSnap(!snap)} title="Snap to grid (G)">Snap</button>
+            <select aria-label="Grid resolution" value={grid} onChange={event => setGrid(Number(event.target.value))}>
+              {grids.map(value => <option key={value} value={value}>1/{3840 / value}</option>)}
+            </select>
+            <button disabled={noteDisabled} title="Quantize (Q)" onClick={() => void send({ action: 'quantize', ids, grid })}>Quantize</button>
+          </div>
+          <label className="comp-zoom"><Icon name="zoomIn" /> <input aria-label="Horizontal zoom" type="range" min=".025" max=".4"
+            step=".005" value={zoom} onChange={event => setZoom(Number(event.target.value))} /></label>
+        </div>
+        {clip ? <PianoEditor key={`${state?.epoch}:${clip.id}`} clip={clip} pixels={zoom} grid={grid} snap={snap} tool={tool}
+          selected={selected} setSelected={setSelected} setCursor={tick => { cursor.current = tick; }}
+          submit={(action, target) => void send(action, target)} setPlaying={setPlaying} />
+          : <div className="comp-empty">{!state ? 'Opening the MIDI workspace…' :
+            state.track ? 'Create or select a MIDI clip to start composing.' : 'Add a MIDI instrument track to start composing.'}</div>}
+        <footer className="comp-footer">
+          <span>{clip ? `${clip.notes.length} notes · ${ids.length} selected` : 'Piano roll'}</span>
+          {clip && <span>{tool === 'pencil' ? 'Click or drag to draw a note' : 'Drag empty space to select notes'}</span>}
+        </footer>
+      </section>
+    </div>
+  </main>;
+}

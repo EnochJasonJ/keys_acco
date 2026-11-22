@@ -6,6 +6,10 @@
 #include "TimelineGrid.h"
 #include "PianoRoll.h"
 #include <deque>
+#if KEYS_WEB_UI
+#include "WebTransport.h"
+#include "Composition.h"
+#endif
 
 namespace
 {
@@ -272,8 +276,19 @@ public:
         tempoUp.setTitle("Increase tempo");
         addAndMakeVisible(arrangeTab);
         addAndMakeVisible(midiTab);
-        arrangeTab.onClick = [this] { showWorkspace(true); };
-        midiTab.onClick = [this] { showWorkspace(false); };
+        arrangeTab.onClick = [this]
+        {
+#if KEYS_WEB_UI
+            if (webTransport != nullptr)
+                return;
+#endif
+            showNativeWorkspace(true);
+        };
+        midiTab.onClick = [this] { showNativeWorkspace(false); };
+#if KEYS_WEB_UI
+        addAndMakeVisible(webToggle);
+        webToggle.onClick = [this] { setWebTransportEnabled(webTransport == nullptr); };
+#endif
         showWorkspace(true);
 
         refreshDevices();
@@ -287,6 +302,10 @@ public:
     ~MainView() override
     {
         stopTimer();
+#if KEYS_WEB_UI
+        composition.stop();
+        webTransport.reset();
+#endif
         deviceChanges = {};
         input.close();
         audio.removeAudioCallback(&arranger);
@@ -306,6 +325,10 @@ public:
         g.fillRect(getLocalBounds().removeFromTop(44));
         g.setColour(juce::Colour(0xff535257));
         g.drawHorizontalLine(43, 0.0f, static_cast<float>(getWidth()));
+#if KEYS_WEB_UI
+        if (webTransport != nullptr)
+            return;
+#endif
         g.setColour(juce::Colour(0xff1d2120));
         g.fillRoundedRectangle(transportDisplay.toFloat(), 3.0f);
         g.setColour(juce::Colour(0xff555b54));
@@ -364,9 +387,20 @@ public:
         arrangeTab.setBounds(toolbar.removeFromLeft(66).reduced(1, 6));
         midiTab.setBounds(toolbar.removeFromLeft(82).reduced(1, 6));
         toolbar.removeFromLeft(8);
+#if KEYS_WEB_UI
+        webToggle.setBounds(toolbar.removeFromRight(108).reduced(1, 6));
+        toolbar.removeFromRight(5);
+#endif
         auto midi = toolbar.removeFromRight(206).reduced(1, 6);
         inputLabel.setBounds(midi.removeFromLeft(65));
         device.setBounds(midi);
+#if KEYS_WEB_UI
+        if (webTransport != nullptr)
+        {
+            webTransport->setBounds(getLocalBounds().withTrimmedTop(44));
+            return;
+        }
+#endif
         if (arranging)
             recordButton.setBounds(toolbar.removeFromLeft(34).reduced(2, 6));
         transport.setBounds(toolbar.removeFromLeft(36).reduced(2, 6));
@@ -395,6 +429,54 @@ public:
         else
             layoutMidi(area);
     }
+
+#if KEYS_WEB_UI
+    void setWebTransportEnabled(bool enabled)
+    {
+        if (enabled == (webTransport != nullptr))
+            return;
+        resetPressedShortcuts();
+        if (enabled)
+        {
+            capturingShortcut = false;
+            capturingRange = false;
+            cancelLearn();
+            updateRangeView();
+            updateBinding();
+            webTransport = std::make_unique<keys::WebTransport>(
+                [this](const auto& request, auto& browser) { return handleWebRequest(request, browser); });
+            for (auto* component : getChildren())
+            {
+                if (component == &title || component == &arrangeTab || component == &midiTab
+                    || component == &inputLabel || component == &device || component == &webToggle
+                    || !component->isVisible())
+                    continue;
+                hiddenForWeb.emplace_back(component);
+                component->setVisible(false);
+            }
+            arrangeTab.setToggleState(true, juce::dontSendNotification);
+            midiTab.setToggleState(false, juce::dontSendNotification);
+            webToggle.setButtonText("Native UI");
+            addAndMakeVisible(*webTransport);
+            resized();
+            webTransport->open();
+        }
+        else
+        {
+            composition.stop();
+            webTransport.reset();
+            for (const auto& component : hiddenForWeb)
+                if (component != nullptr)
+                    component->setVisible(true);
+            hiddenForWeb.clear();
+            webToggle.setButtonText("React UI");
+            showWorkspace(arranging);
+            updatePlayback();
+            grabKeyboardFocus();
+        }
+        repaint();
+    }
+#endif
 
     void resetPressedShortcuts() noexcept { pressed.fill(ShortcutPress::up); }
 
@@ -440,7 +522,12 @@ public:
             return false;
 
         const auto index = static_cast<std::size_t>(slot - shortcuts.begin());
-        if (playbackButtons[index]->isEnabled())
+        bool available = playbackButtons[index]->isEnabled();
+#if KEYS_WEB_UI
+        if (webTransport != nullptr)
+            available = webActionAvailable(index);
+#endif
+        if (available)
         {
             if (isTempoCommand(commands[index]))
                 down = ShortcutPress::repeatingTempo;
@@ -459,6 +546,166 @@ public:
     }
 
 private:
+    void showNativeWorkspace(bool arrangement)
+    {
+#if KEYS_WEB_UI
+        setWebTransportEnabled(false);
+#endif
+        showWorkspace(arrangement);
+    }
+
+#if KEYS_WEB_UI
+    keys::TransportSnapshot webState() const
+    {
+        const bool playing = live.isPlaying();
+        const bool recording = take.has_value();
+        const int tick = playing || recording ? arranger.timelineTick() : -1;
+        const auto queued = live.queuedSection();
+        return { playing, recording, recording && arranger.isCountingIn(), live.bpm(),
+                 tick >= 0 ? tick / StyleTimeline::ticksPerBar + 1 : 0,
+                 playing || recording ? arranger.currentBeat() : 0,
+                 playing ? arranger.activeSection() : -1, live.requested.load(std::memory_order_relaxed),
+                 playing && queued != 0 ? queued : -1, audioError, shortcuts };
+    }
+
+    keys::EditorSnapshot webEditorState() const
+    {
+        return { barSelection.first + 1, barSelection.last + 1, recordTrack.getSelectedId() - 1,
+                 targetSection.getSelectedId() - 1, styleDirty, activeId.isNotEmpty(), styleName,
+                 recordStatus.getText(), webFileStatus };
+    }
+
+    juce::var webArrangementRequest(const juce::var& request, const juce::String& type,
+                                    keys::WebTransport& browser)
+    {
+        if (type == "getArrangement")
+        {
+            auto reply = keys::transportResult(true, {}, browser.arrangement(encodeStyle(style)));
+            reply.getDynamicObject()->setProperty("editor", browser.initialEditor(webEditorState()));
+            return reply;
+        }
+
+        if (type == "record")
+        {
+            if (!take && (live.isPlaying() || activeId.isEmpty() || capturingRange))
+                return keys::transportResult(false, "Stop playback and select a MIDI input before recording");
+            recordButton.onClick();
+            return keys::transportResult(true);
+        }
+        if (take)
+            return keys::transportResult(false, "Stop recording before changing the arrangement");
+
+        if (type == "selectRange")
+        {
+            const auto first = request.getProperty("first", {});
+            const auto last = request.getProperty("last", {});
+            if (!first.isInt() || !last.isInt() || static_cast<int>(first) < 1
+                || static_cast<int>(last) < static_cast<int>(first)
+                || static_cast<int>(last) > static_cast<int>(style.bars.size()))
+                return keys::transportResult(false, "Invalid bar range");
+            selectBars({ static_cast<int>(first) - 1, static_cast<int>(last) - 1 });
+        }
+        else if (type == "armTrack")
+        {
+            const auto track = request.getProperty("track", {});
+            if (!track.isInt() || !juce::isPositiveAndBelow(static_cast<int>(track), trackCount))
+                return keys::transportResult(false, "Unknown MIDI track");
+            trackArm[static_cast<std::size_t>(static_cast<int>(track))].onClick();
+        }
+        else if (type == "selectSection")
+        {
+            constexpr std::array sectionIds { "MAIN_A", "MAIN_B", "INTRO", "FILL", "ENDING", "MAIN_C", "BREAK" };
+            const auto value = request.getProperty("section", {}).toString();
+            const auto found = std::find_if(sectionIds.begin(), sectionIds.end(), [&](auto id) { return value == id; });
+            if (found == sectionIds.end())
+                return keys::transportResult(false, "Unknown arranger section");
+            targetSection.setSelectedId(static_cast<int>(found - sectionIds.begin()) + 1, juce::dontSendNotification);
+            const auto showRange = request.getProperty("showRange", false);
+            if (showRange.isBool() && static_cast<bool>(showRange))
+                selectBars(style.assignments[static_cast<std::size_t>(found - sectionIds.begin())]);
+            else
+                updateTimelineStatus();
+        }
+        else if (type == "assignRange")
+            assignBars.onClick();
+        else if (type == "addBar")
+        {
+            if (live.isPlaying() || style.bars.size() >= StyleTimeline::maxBars)
+                return keys::transportResult(false, "Cannot add a bar during playback or beyond the style limit");
+            addBarButton.onClick();
+        }
+        else if (type == "openStyle" || type == "saveStyle")
+        {
+            if (type == "openStyle" && live.isPlaying())
+                return keys::transportResult(false, "Stop playback before opening a style");
+            webFileStatus.clear();
+            chooseStyleFile(type == "saveStyle");
+        }
+        else
+            return keys::transportResult(false, "Unknown arranger request");
+
+        browser.publishEditor(webEditorState());
+        return keys::transportResult(true);
+    }
+
+    bool webActionAvailable(std::size_t index) const
+    {
+        if (take)
+            return index == transportActionIndex;
+        if (commands[index] == LiveControls::fill || commands[index] == LiveControls::breakBar
+            || commands[index] == LiveControls::ending)
+            return live.isPlaying() && arranger.activeSection() != endingSection;
+        return true;
+    }
+
+    juce::var handleWebRequest(const juce::var& request, keys::WebTransport& browser)
+    {
+        if (&browser != webTransport.get())
+            return keys::transportResult(false, "React view is inactive");
+        const auto type = request.getProperty("type", {}).toString();
+        if (type == "composition")
+            return composition.request(request);
+        if (type == "getState")
+            return keys::transportResult(true, {}, browser.initial(webState()));
+
+        if (type != "command" && type != "shortcut")
+            return webArrangementRequest(request, type, browser);
+
+        std::size_t index = commands.size();
+        if (type == "command")
+        {
+            const auto command = request.getProperty("command", {});
+            if (command.isString())
+                for (std::size_t i = 0; i < keys::commandIds.size(); ++i)
+                    if (command.toString() == keys::commandIds[i])
+                    {
+                        index = i;
+                        break;
+                    }
+        }
+        else if (type == "shortcut")
+        {
+            const auto value = request.getProperty("keyCode", {});
+            const auto repeat = request.getProperty("repeat", {});
+            const auto code = normalizeShortcut(static_cast<int>(value));
+            if (!value.isInt() || !repeat.isBool() || !isShortcut(code))
+                return keys::transportResult(false, "Invalid shortcut");
+            const auto found = std::find(shortcuts.begin(), shortcuts.end(), code);
+            if (found == shortcuts.end() || armed || capturingRange || capturingShortcut)
+                return keys::transportResult(true);
+            index = static_cast<std::size_t>(found - shortcuts.begin());
+            if (static_cast<bool>(repeat) && !isTempoCommand(commands[index]))
+                return keys::transportResult(true);
+        }
+
+        if (index == commands.size())
+            return keys::transportResult(false, "Unknown transport request");
+        if (webActionAvailable(index))
+            performAction(index);
+        return keys::transportResult(true);
+    }
+#endif
+
     void showWorkspace(bool arrangement)
     {
         arranging = arrangement;
@@ -761,6 +1008,7 @@ private:
             timelineGrid.refresh();
             resized();
             updateTimelineStatus();
+            publishWebArrangement();
         };
         openStyleButton.onClick = [this] { chooseStyleFile(false); };
         saveStyleButton.onClick = [this] { chooseStyleFile(true); };
@@ -827,6 +1075,7 @@ private:
             const auto last = static_cast<int>(style.bars.size()) - 1;
             selectBars({ last, last });
             timelineViewport.setViewPosition(timelineGrid.getWidth(), 0);
+            publishWebArrangement();
             updatePlayback();
         };
         populateBarSelectors();
@@ -880,6 +1129,25 @@ private:
                                juce::dontSendNotification);
     }
 
+    void publishWebArrangement()
+    {
+#if KEYS_WEB_UI
+        if (webTransport != nullptr)
+            webTransport->emitEventIfBrowserIsVisible(keys::arrangementEvent,
+                webTransport->arrangement(encodeStyle(style)));
+#endif
+    }
+
+    void showStyleError(const juce::String& error)
+    {
+        timelineStatus.setText(error, juce::dontSendNotification);
+#if KEYS_WEB_UI
+        webFileStatus = error;
+        if (webTransport != nullptr)
+            webTransport->publishEditor(webEditorState());
+#endif
+    }
+
     void chooseStyleFile(bool saving)
     {
         if (styleChooser != nullptr)
@@ -902,13 +1170,18 @@ private:
 
     void useStyleFile(juce::File file, bool saving)
     {
+        if (take)
+        {
+            showStyleError("Stop recording before changing style files");
+            return;
+        }
         if (saving)
         {
             if (file.getFileExtension().isEmpty())
                 file = file.withFileExtension(".keysstyle");
             if (!file.replaceWithText(juce::JSON::toString(encodeStyle(style))))
             {
-                timelineStatus.setText("Could not save style", juce::dontSendNotification);
+                showStyleError("Could not save style");
                 return;
             }
         }
@@ -916,7 +1189,7 @@ private:
         {
             if (live.isPlaying())
             {
-                timelineStatus.setText("Stop playback before opening a style", juce::dontSendNotification);
+                showStyleError("Stop playback before opening a style");
                 return;
             }
             juce::var json;
@@ -924,17 +1197,23 @@ private:
                 && juce::JSON::parse(file.loadFileAsString(), json).wasOk() ? decodeStyle(json) : std::nullopt;
             if (!parsed)
             {
-                timelineStatus.setText("Invalid style file", juce::dontSendNotification);
+                showStyleError("Invalid style file");
                 return;
             }
             style = std::move(*parsed);
             replaceEngineStyle();
             populateBarSelectors();
+            publishWebArrangement();
         }
         styleFile = file;
         styleName = file.getFileNameWithoutExtension();
         styleDirty = false;
         updateTimelineStatus();
+#if KEYS_WEB_UI
+        webFileStatus.clear();
+        if (webTransport != nullptr)
+            webTransport->publishEditor(webEditorState());
+#endif
     }
 
     void replaceEngineStyle()
@@ -996,6 +1275,7 @@ private:
             styleDirty = true;
             updateTimelineStatus();
             updateRoll(true);
+            publishWebArrangement();
             recordStatus.setText("Take recorded", juce::dontSendNotification);
         }
         else
@@ -1080,6 +1360,15 @@ private:
 
         const bool playing = live.isPlaying();
         const bool recording = take.has_value();
+        updatePlaybackTimer(playing, recording);
+#if KEYS_WEB_UI
+        if (webTransport != nullptr)
+        {
+            webTransport->publish(webState());
+            webTransport->publishEditor(webEditorState());
+            return;
+        }
+#endif
         openStyleButton.setEnabled(!playing && !recording);
         saveStyleButton.setEnabled(!recording);
         addBarButton.setEnabled(!playing && !recording && style.bars.size() < StyleTimeline::maxBars);
@@ -1179,6 +1468,10 @@ private:
                                       + qualities[static_cast<std::size_t>(chord / 12)],
                         juce::dontSendNotification);
 
+    }
+
+    void updatePlaybackTimer(bool playing, bool recording)
+    {
         if (playing || recording || activeId.isNotEmpty())
         {
             if (!isTimerRunning())
@@ -1528,12 +1821,24 @@ private:
     std::unique_ptr<juce::FileChooser> styleChooser;
     juce::ToggleButton showTiming;
     juce::ListBox monitor { "Incoming MIDI", this };
+#if KEYS_WEB_UI
+    juce::TextButton webToggle { "React UI" };
+    juce::String webFileStatus;
+    std::unique_ptr<keys::WebTransport> webTransport;
+    keys::Composition composition { audio, live, [this] { return ensureAudio(); },
+        [this](const char* event, juce::var state)
+        {
+            if (webTransport != nullptr)
+                webTransport->emitEventIfBrowserIsVisible(event, state);
+        } };
+    std::vector<juce::Component::SafePointer<juce::Component>> hiddenForWeb;
+#endif
 };
 
 class MainWindow final : public juce::DocumentWindow
 {
 public:
-    MainWindow() : DocumentWindow("MIDI Arranger", juce::Colour(0xff27282b), allButtons)
+    explicit MainWindow(bool openReact = false) : DocumentWindow("MIDI Arranger", juce::Colour(0xff27282b), allButtons)
     {
         setUsingNativeTitleBar(true);
         setContentOwned(new MainView, true);
@@ -1542,6 +1847,12 @@ public:
         centreWithSize(getWidth(), getHeight());
         setVisible(true);
         getContentComponent()->grabKeyboardFocus();
+#if KEYS_WEB_UI
+        if (openReact)
+            static_cast<MainView*>(getContentComponent())->setWebTransportEnabled(true);
+#else
+        juce::ignoreUnused(openReact);
+#endif
     }
 
     void activeWindowStatusChanged() override
@@ -1560,7 +1871,11 @@ public:
     const juce::String getApplicationName() override { return "MIDI Arranger"; }
     const juce::String getApplicationVersion() override { return "0.7.0"; }
     bool moreThanOneInstanceAllowed() override { return false; }
-    void initialise(const juce::String&) override { window = std::make_unique<MainWindow>(); }
+    void initialise(const juce::String& arguments) override
+    {
+        const auto options = juce::StringArray::fromTokens(arguments, true);
+        window = std::make_unique<MainWindow>(!options.contains("--native-ui"));
+    }
     void shutdown() override { window.reset(); }
 
 private:

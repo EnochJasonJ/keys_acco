@@ -1,0 +1,60 @@
+#pragma once
+
+#include "CompositionPreview.h"
+#include "project/MidiEditService.h"
+#include "project/ProjectFile.h"
+#include <juce_gui_basics/juce_gui_basics.h>
+
+namespace keys
+{
+inline constexpr auto compositionEvent = "keys.composition.v1";
+inline constexpr auto compositionPlayEvent = "keys.composition.play.v1";
+
+class Composition : private juce::Timer
+{
+public:
+    using Publish = std::function<void(const char*, juce::var)>;
+
+    Composition(juce::AudioDeviceManager& audio, LiveControls& legacy,
+                std::function<bool()> ensureAudio, Publish publish);
+    ~Composition();
+
+    juce::var request(const juce::var& value);
+    juce::var state() const;
+    void tick();
+    void stop();
+    juce::Result openFrom(const juce::File& file);
+    juce::Result saveTo(const juce::File& file);
+
+private:
+    void timerCallback() override { tick(); }
+    void newProject();
+    void replace(project::ProjectDocument next, juce::File path);
+    juce::Result chooseFile(bool saving);
+    juce::Result createTrack(const juce::var& value);
+    juce::Result createClip(const juce::var& value, bool linked);
+    juce::Result play();
+    juce::var edit(const juce::var& value, const juce::String& action);
+    void changed(bool refreshPreview = false);
+    juce::var reply(const juce::String& error = {}, bool conflict = false) const;
+
+    juce::AudioDeviceManager& audio;
+    LiveControls& legacy;
+    std::function<bool()> ensureAudio;
+    Publish publish;
+    project::ProjectDocument document;
+    std::unique_ptr<project::MidiEditService> service;
+    std::optional<project::MidiClipboard> clipboard;
+    std::unique_ptr<CompositionPreview> preview;
+    std::unique_ptr<juce::FileChooser> chooser;
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+    juce::File path;
+    juce::String fileError;
+    mutable juce::var cachedState;
+    project::TrackId selectedTrack {};
+    project::InstanceId selectedClip {};
+    int epoch = 0, revision = 0;
+    unsigned lastPosition = 0;
+    bool dirty = false, choosing = false;
+};
+}

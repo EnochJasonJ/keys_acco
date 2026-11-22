@@ -1,0 +1,629 @@
+#include "editing/MidiRevisionPlayer.h"
+#include "project/MidiEditService.h"
+#include "project/TakeCommitter.h"
+#include "project/ProjectFile.h"
+#include "MidiTake.h"
+#include "StyleFile.h"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <thread>
+
+#if JUCE_MAC || JUCE_LINUX
+#include <sys/resource.h>
+#endif
+
+namespace
+{
+thread_local bool inCallback = false;
+thread_local unsigned heapOperations = 0;
+
+void* allocate(std::size_t size)
+{
+    if (inCallback)
+        ++heapOperations;
+    if (auto* pointer = std::malloc(std::max<std::size_t>(size, 1)))
+        return pointer;
+    throw std::bad_alloc{};
+}
+
+void* allocateAligned(std::size_t size, std::align_val_t alignment)
+{
+    if (inCallback)
+        ++heapOperations;
+    const auto a = static_cast<std::size_t>(alignment);
+    if (auto* pointer = std::aligned_alloc(a, ((std::max<std::size_t>(size, 1) - 1) / a + 1) * a))
+        return pointer;
+    throw std::bad_alloc{};
+}
+
+void deallocate(void* pointer) noexcept
+{
+    if (inCallback && pointer)
+        ++heapOperations;
+    std::free(pointer);
+}
+}
+
+void* operator new(std::size_t size) { return allocate(size); }
+void* operator new[](std::size_t size) { return allocate(size); }
+void* operator new(std::size_t size, std::align_val_t alignment) { return allocateAligned(size, alignment); }
+void* operator new[](std::size_t size, std::align_val_t alignment) { return allocateAligned(size, alignment); }
+void operator delete(void* pointer) noexcept { deallocate(pointer); }
+void operator delete[](void* pointer) noexcept { deallocate(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { deallocate(pointer); }
+void operator delete[](void* pointer, std::size_t) noexcept { deallocate(pointer); }
+void operator delete(void* pointer, std::align_val_t) noexcept { deallocate(pointer); }
+void operator delete[](void* pointer, std::align_val_t) noexcept { deallocate(pointer); }
+void operator delete(void* pointer, std::size_t, std::align_val_t) noexcept { deallocate(pointer); }
+void operator delete[](void* pointer, std::size_t, std::align_val_t) noexcept { deallocate(pointer); }
+
+namespace
+{
+using namespace keys::editing;
+using namespace keys::project;
+namespace engine = keys::engine;
+
+#define CHECK(condition) do { if (!(condition)) { \
+    std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); std::exit(1); } } while (false)
+
+constexpr TrackId track{100};
+constexpr BusId master{1};
+constexpr ContentId content{4}, fork{6};
+constexpr InstanceId first{15}, linked{31};
+constexpr RevisionId initial{1};
+
+ProjectDocument projectWith(MidiSource source, std::uint32_t length = 960, bool loop = true)
+{
+    ProjectDocument result;
+    result.master = master;
+    result.buses.push_back({master, "Master", {}, 2, {}, {}});
+    Track midi;
+    midi.id = track;
+    midi.name = "MIDI";
+    midi.instrument = Instrument::bass;
+    midi.chord = ChordMode::legacyBass;
+    midi.output = master;
+    result.tracks.push_back(midi);
+    result.clips.contents.push_back({content, "Clip", initial,
+        {std::make_shared<const ClipRevision>(initial, length, std::move(source))}});
+    result.clips.instances = {{first, content, 0, length, loop}, {linked, content, 0, length, loop}};
+    result.arrangement.push_back({PlacementId{1}, track, first, 0});
+    result.scenes.push_back({SceneId{1}, "Main A", SceneRole::main, Quantization::bar, 3840, {}, {},
+                             {{track, PlayClip{linked}}}});
+    CHECK(result.validate().wasOk());
+    return result;
+}
+
+ProjectDocument fixture()
+{
+    return projectWith({{{2, 101, 72, 3, 60, 80}, {7, 263, 132, 5, 64, 90}}, {{20, 125, 0xb2, 64, 127}}});
+}
+
+MidiEditTarget target(const MidiEditService& service, InstanceId id = first)
+{
+    const auto view = service.view(id);
+    CHECK(view);
+    return view->target;
+}
+
+const MidiSource& midi(const ProjectDocument& document, ContentId id = content)
+{
+    const auto revision = document.clips.current(id);
+    CHECK(revision);
+    return std::get<MidiSource>(*revision->data);
+}
+
+MidiEditResult apply(MidiEditService& service, MidiEdit command, InstanceId id = first)
+{
+    return service.commit(target(service, id), std::span(&command, 1));
+}
+
+void gesturesAndValidation()
+{
+    auto document = fixture();
+    MidiEditService service(document);
+    const auto before = service.view(first)->revision;
+    const auto start = target(service);
+    const auto inserted = apply(service, InsertNote{5, 8, 16, 72, 55});
+    CHECK(inserted.status == MidiEditStatus::applied && inserted.target);
+    CHECK(midi(document).notes.back().id == 21 && midi(document).notes.back().channel == 16);
+    CHECK(service.view(linked)->revision == service.view(first)->revision);
+    CHECK(std::get<MidiSource>(*before->data).notes.size() == 2);
+
+    const MidiEdit stale = DeleteNotes{{2}};
+    CHECK(service.commit(start, std::span(&stale, 1)).status == MidiEditStatus::staleRevision);
+    CHECK(!service.copy(start, std::array<NoteId, 1>{2}));
+
+    const MidiEdit gesture[] {AdjustNotes{{2, 7}, 20, 20, 3, {}},
+                              AdjustNotes{{2, 7}, 0, 16, 0, 112}};
+    const auto adjusted = service.commit(target(service), gesture);
+    CHECK(adjusted.status == MidiEditStatus::applied);
+    CHECK(document.clips.find(content)->revisions.size() == 3);
+    CHECK(midi(document).notes[0].tick == 121 && midi(document).notes[1].tick == 283);
+    CHECK(midi(document).notes[0].length == 88 && midi(document).notes[1].length == 148);
+    CHECK(midi(document).notes[0].pitch == 63 && midi(document).notes[1].velocity == 112);
+    CHECK(midi(document).events[0].id == 20 && midi(document).events[0].tick == 125 && midi(document).events[0].data2 == 127);
+
+    CHECK(service.undo().status == MidiEditStatus::applied);
+    CHECK(target(service).revision > adjusted.target->revision && midi(document).notes[0].tick == 101);
+    CHECK(midi(document).notes.size() == 3); // Both completed adjustments were one undo step.
+    CHECK(service.redo().status == MidiEditStatus::applied);
+    CHECK(midi(document).notes[0].length == 88 && midi(document).notes[1].velocity == 112);
+    CHECK(target(service).revision > adjusted.target->revision);
+
+    const auto invalidAgainst = document.clips.current(content);
+    for (const auto invalidNote : {InsertNote{0, 1, 0, 60, 30}, InsertNote{0, 1, 17, 60, 30},
+                                   InsertNote{2, 0, 1, 60, 4}, InsertNote{959, 2, 1, 60, 3},
+                                   InsertNote{1, 2, 1, 128, 3}, InsertNote{1, 2, 1, 60, 128},
+                                   InsertNote{1, 2, 1, 60, 0}})
+        CHECK(apply(service, invalidNote).status == MidiEditStatus::invalidEdit);
+
+    const MidiEdit invalidGesture[] {DeleteNotes{{21}}, AdjustNotes{{2, 7}, -122, -122}};
+    CHECK(service.commit(target(service), invalidGesture).status == MidiEditStatus::invalidEdit);
+    CHECK(document.clips.current(content) == invalidAgainst);
+    CHECK(apply(service, DeleteNotes{{2, 2}}).status == MidiEditStatus::invalidEdit);
+    CHECK(apply(service, DeleteNotes{{20}}).status == MidiEditStatus::invalidEdit); // Channel events cannot be removed as notes.
+    CHECK(apply(service, AdjustNotes{{2}, 0, 0}).status == MidiEditStatus::noChange);
+
+    CHECK(apply(service, QuantizeNotes{{2, 7}, 120, 100, true}).status == MidiEditStatus::applied);
+    CHECK(midi(document).notes[0].tick == 120 && midi(document).notes[1].tick == 240);
+    CHECK(midi(document).notes[0].length == 120 && midi(document).notes[1].length == 120);
+    CHECK(apply(service, QuantizeNotes{{21}, 120, 50, false}).status == MidiEditStatus::applied);
+    CHECK(midi(document).notes[2].tick == 2 && midi(document).notes[2].length == 8);
+    CHECK(apply(service, QuantizeNotes{{2}, 0, 100, false}).status == MidiEditStatus::invalidEdit);
+    CHECK(apply(service, QuantizeNotes{{2}, 120, 101, false}).status == MidiEditStatus::invalidEdit);
+
+    const std::array<NoteId, 2> ids{7, 2};
+    const auto clipboard = service.copy(target(service), ids);
+    CHECK(clipboard && clipboard->notes[0].tick == 0 && clipboard->notes[1].tick == 120);
+    CHECK(apply(service, PasteNotes{*clipboard, 850}).status == MidiEditStatus::invalidEdit);
+    CHECK(apply(service, PasteNotes{*clipboard, 500}).status == MidiEditStatus::applied);
+    CHECK(midi(document).notes[3].tick == 500 && midi(document).notes[4].tick == 620);
+    CHECK(midi(document).notes[3].id == 22 && midi(document).notes[4].id == 23);
+    CHECK(midi(document).notes[4].channel == 5 && midi(document).notes[4].velocity == 112);
+    CHECK(apply(service, DeleteNotes{{22, 23}}).status == MidiEditStatus::applied);
+    CHECK(midi(document).notes.size() == 3 && midi(document).events.size() == 1);
+    CHECK(service.undo().status == MidiEditStatus::applied && midi(document).notes.size() == 5);
+    CHECK(service.redo().status == MidiEditStatus::applied && midi(document).notes.size() == 3);
+
+    const juce::TemporaryFile output(juce::File::getCurrentWorkingDirectory().getChildFile("edit-fixture.keysproject"));
+    CHECK(saveProject(output.getFile(), document).wasOk());
+    auto loaded = loadProject(output.getFile());
+    CHECK(loaded.document);
+    auto& reopened = *loaded.document;
+    CHECK(reopened.clips.find(content)->revisions.size() == document.clips.find(content)->revisions.size());
+    CHECK(midi(reopened).events[0].status == 0xb2 && reopened.clips.midiIdHighWater(content) == 23);
+    MidiEditService reedit(reopened);
+    CHECK(reedit.undo().status == MidiEditStatus::noChange);
+    CHECK(apply(reedit, InsertNote{45, 60, 1, 1, 1}).status == MidiEditStatus::applied && midi(reopened).notes.back().id == 24);
+}
+
+void linkedAndIndependent()
+{
+    auto document = fixture();
+    MidiEditService service(document);
+    const auto frozen = document.snapshot();
+    CHECK(frozen && frozen->clips.current(content) == service.view(first)->revision);
+    CHECK(apply(service, AdjustNotes{{2}, 0, 0, -12, {}}).status == MidiEditStatus::applied);
+    CHECK(service.view(linked)->revision == service.view(first)->revision && midi(document).notes[0].pitch == 48);
+    CHECK(midi(*frozen).notes[0].pitch == 60);
+    const auto previous = target(service, linked);
+    CHECK(service.makeIndependent(previous, fork).status == MidiEditStatus::applied);
+    CHECK(service.view(linked)->revision->data == service.view(first)->revision->data);
+    CHECK(target(service, linked).content == fork);
+    CHECK(std::get<PlayClip>(document.scenes[0].slots[0].action).instance == linked);
+    const MidiEdit stale = AdjustNotes{{2}, 0, 0, 2};
+    CHECK(service.commit(previous, std::span(&stale, 1)).status == MidiEditStatus::staleRevision);
+    CHECK(apply(service, AdjustNotes{{2}, 0, 0, 6}, linked).status == MidiEditStatus::applied);
+    const auto forkEdited = target(service, linked);
+    CHECK(midi(document, fork).notes[0].pitch == 54 && midi(document).notes[0].pitch == 48);
+
+    CHECK(service.undo().status == MidiEditStatus::applied);
+    CHECK(target(service, linked).revision > forkEdited.revision && midi(document, fork).notes[0].pitch == 48);
+    CHECK(service.undo().status == MidiEditStatus::applied && target(service, linked).content == content);
+    CHECK(service.commit(previous, std::span(&stale, 1)).status == MidiEditStatus::staleRevision);
+    CHECK(service.redo().status == MidiEditStatus::applied && target(service, linked).content == fork);
+    CHECK(service.redo().status == MidiEditStatus::applied && midi(document, fork).notes[0].pitch == 54);
+    auto altered = midi(document, fork);
+    altered.notes[0].pitch = 56;
+    CHECK(document.clips.appendRevision(fork, std::make_shared<const ClipRevision>(RevisionId{40}, 960, altered)).wasOk());
+    CHECK(service.undo().status == MidiEditStatus::historyConflict);
+}
+
+void recordedTake()
+{
+    auto style = StyleTimeline::starter();
+    style.notes = {{drumsTrack, 3900, 10, 36, 100}, {bassTrack, 3900, 80, 45, 87}};
+    const auto originalStyle = style;
+    constexpr double epoch = 8000.0;
+    MidiTake take({1, 1}, bassTrack, 120);
+    take.capture({0, 3, {0x93, 60, 100}, epoch - 1}, epoch);
+    take.capture({0, 3, {0x93, 43, 113}, epoch + 10}, epoch);
+    take.capture({0, 3, {0x83, 43, 0}, epoch + 190}, epoch);
+    CHECK(take.apply(style, 4800));
+    CHECK(style.bars[1].recordedTracks == (1u << bassTrack) && style.notes.size() == 2);
+    CHECK(style.notes[0] == originalStyle.notes[0] && style.notes[1].tick == 3859 && style.notes[1].length == 346);
+    CHECK(style.notes[1].pitch == 43);
+
+    auto document = fixture();
+    const TakeDestination destination{track, ContentId{100}, InstanceId{200}, PlacementId{300}, 3840, "Recorded Bass"};
+    CHECK(TakeCommitter::importRecordedRange(document, destination, originalStyle, LegacyLane::bass, {1, 1}).status
+                   == TakeCommitStatus::empty);
+    CHECK(TakeCommitter::commit(document, destination, 960, MidiSource{}).status == TakeCommitStatus::empty);
+    CHECK(document.clips.contents.size() == 1);
+    const auto encoded = juce::JSON::toString(encodeStyle(style));
+    CHECK(TakeCommitter::importRecordedRange(document, destination, style, LegacyLane::bass, {1, 1}).status
+                   == TakeCommitStatus::applied);
+    CHECK(juce::JSON::toString(encodeStyle(style)) == encoded);
+    CHECK(midi(document, destination.content).notes[0].channel == 1 && midi(document, destination.content).notes[0].tick == 19);
+    CHECK(midi(document, destination.content).notes[0].velocity == 113 && document.arrangement.back().start == 3840);
+    MidiEditService editor(document);
+    CHECK(apply(editor, AdjustNotes{{1}, 0, 0, 2}, destination.instance).status == MidiEditStatus::applied);
+    CHECK(midi(document, destination.content).notes[0].pitch == 45 && style.notes[1].pitch == 43);
+
+    const TakeDestination native{track, ContentId{101}, InstanceId{201}, PlacementId{301}, 0, "Native MIDI take"};
+    CHECK(TakeCommitter::commit(document, native, 960, MidiSource{{{1, 24, 120, 16, 88, 100}}}).status
+                   == TakeCommitStatus::applied);
+    CHECK(midi(document, native.content).notes[0].channel == 16);
+}
+
+void guardRender(MidiRevisionPlayer& player, std::uint32_t frames, MidiBlock& block)
+{
+    const auto count = heapOperations;
+    inCallback = true;
+    player.render(frames, block);
+    inCallback = false;
+    CHECK(count == heapOperations);
+}
+
+void playbackHandoff()
+{
+    auto document = projectWith({{{1, 0, 960, 1, 40, 110}}});
+    document.tracks[0].instrument = Instrument::externalMidi;
+    document.tracks[0].midiOutput = "Test MIDI";
+    const std::array ports{engine::PortBinding{"Test MIDI", 20}};
+    engine::PrepareOptions options;
+    options.midiPorts = ports;
+    engine::AudioEngine renderer(48000);
+    auto plan = engine::RenderPlan::prepare(document, options);
+    CHECK(renderer.publish(plan.plan) == engine::PublishResult::accepted);
+
+    MidiEditService editor(document);
+    MidiRevisionPlayer player(track, first, 48000, 120);
+    auto original = PreparedMidiClip::prepare(document, first);
+    auto staleSnapshot = PreparedMidiClip::prepare(document, first);
+    CHECK(player.publish(original) && player.start());
+    CHECK(player.activeRevision() == initial);
+
+    std::array<float, 512> left{}, right{};
+    MidiBlock block;
+    const auto render = [&](unsigned frames, std::span<const engine::TimedEvent> events)
+    {
+        const auto count = heapOperations;
+        inCallback = true;
+        const auto result = renderer.process({left.data(), right.data(), frames}, events);
+        inCallback = false;
+        CHECK(result == engine::ProcessResult::ok && heapOperations == count);
+    };
+    const auto expectWire = [&](std::uint8_t pitch, bool on, std::uint64_t sample)
+    {
+        engine::ExternalNote note{};
+        CHECK(renderer.readExternal(note) && note.port == 20 && note.pitch == pitch
+              && (note.velocity != 0) == on && note.sample == sample);
+    };
+    engine::Event chord{engine::EventKind::chord};
+    chord.chord = 14; // D minor maps the authored E to F.
+    CHECK(renderer.post(chord) == engine::PostResult::accepted);
+    guardRender(player, 64, block);
+    CHECK(block.count == 2 && block.storage[0].event.kind == engine::EventKind::replaceClip);
+    const auto oldToken = block.storage[0].event.generation;
+    render(64, block.events());
+    expectWire(41, true, 0);
+
+    CHECK(apply(editor, AdjustNotes{{1}, 0, 0, 3}).status == MidiEditStatus::applied);
+    auto next = PreparedMidiClip::prepare(document, first);
+    CHECK(player.publish(next));
+    CHECK(apply(editor, AdjustNotes{{1}, 0, 0, 1}).status == MidiEditStatus::applied);
+    const auto newest = target(editor).revision;
+    next = PreparedMidiClip::prepare(document, first);
+    CHECK(player.publish(next)); // Supersedes the intermediate revision.
+    CHECK(!player.publish(staleSnapshot) && staleSnapshot);
+
+    unsigned position = 64;
+    while (position < 23980)
+    {
+        const auto frames = std::min(512u, 23980u - position);
+        guardRender(player, frames, block);
+        CHECK(block.count == 0 && player.activeRevision() == initial);
+        render(frames, block.events());
+        position += frames;
+    }
+    chord.chord = 5; // A chord change never changes the stored pitch of the note to release.
+    CHECK(renderer.post(chord) == engine::PostResult::accepted);
+    guardRender(player, 64, block);
+    CHECK(player.activeRevision() == newest && block.count == 2 && block.storage[0].frame == 20);
+    CHECK(block.storage[0].event.generation != oldToken && block.storage[1].event.pitch == 44);
+    const engine::TimedEvent events[] {block.storage[0], block.storage[1],
+        {21, {engine::EventKind::clipOff, track, 0, oldToken, 1, 1, 40, 0}}};
+    render(64, events);
+    expectWire(41, false, 24000);
+    expectWire(49, true, 24000);
+    engine::ExternalNote extra{};
+    CHECK(!renderer.readExternal(extra)); // The stale release cannot cut the new note.
+    const auto retired = player.collectRetired();
+    CHECK(retired && retired->revisionId() == initial);
+    player.stop();
+    guardRender(player, 64, block);
+    CHECK(block.count == 1 && block.storage[0].event.generation == 0);
+    render(64, block.events());
+    expectWire(49, false, 24044);
+}
+
+void oneShotAndTrim()
+{
+    auto document = projectWith({{{1, 0, 960, 2, 60, 110}}}, 960, false);
+    MidiEditService editor(document);
+    MidiRevisionPlayer player(track, first, 44100, 137);
+    auto prepared = PreparedMidiClip::prepare(document, first);
+    CHECK(player.publish(prepared) && !player.playing());
+    CHECK(apply(editor, AdjustNotes{{1}, 0, 0, 1}).status == MidiEditStatus::applied);
+    const auto firstLaunch = target(editor).revision;
+    prepared = PreparedMidiClip::prepare(document, first);
+    CHECK(player.publish(prepared) && player.start() && player.activeRevision() == firstLaunch);
+    MidiBlock block;
+    guardRender(player, 64, block);
+    CHECK(block.count == 2 && block.storage[1].event.pitch == 61);
+
+    CHECK(apply(editor, AdjustNotes{{1}, 0, 0, 2}).status == MidiEditStatus::applied);
+    const auto nextLaunch = target(editor).revision;
+    prepared = PreparedMidiClip::prepare(document, first);
+    CHECK(player.publish(prepared));
+    unsigned elapsed = 64;
+    while (elapsed < 19314)
+    {
+        const auto frames = std::min(512u, 19314u - elapsed);
+        guardRender(player, frames, block);
+        CHECK(player.activeRevision() == firstLaunch && block.count == 0);
+        elapsed += frames;
+    }
+    guardRender(player, 64, block);
+    CHECK(!player.playing() && player.activeRevision() == RevisionId{});
+    CHECK(block.count == 1 && block.storage[0].frame == 0 && block.storage[0].event.generation == 0);
+    CHECK(player.start() && player.activeRevision() == nextLaunch);
+    guardRender(player, 64, block);
+    CHECK(block.count == 2 && block.storage[1].event.pitch == 63);
+
+    auto trimmed = projectWith({{{1, 30, 90, 16, 66, 90}, {2, 200, 60, 1, 68, 100}}});
+    trimmed.clips.instances[0].offset = 60;
+    trimmed.clips.instances[0].length = 120;
+    MidiRevisionPlayer trim(track, first, 48000, 120);
+    prepared = PreparedMidiClip::prepare(trimmed, first);
+    CHECK(prepared && prepared->eventCount() == 2 && trim.publish(prepared) && trim.start());
+    guardRender(trim, 1, block);
+    CHECK(block.count == 2 && block.storage[1].frame == 0 && block.storage[1].event.channel == 16);
+}
+
+void boundedHandoff()
+{
+    auto document = projectWith({{{1, 0, 4, 1, 40, 100}}}, 4);
+    MidiRevisionPlayer player(track, first, 48000, 120);
+    MidiBlock block;
+    auto clip = PreparedMidiClip::prepare(document, first);
+    CHECK(player.publish(clip) && player.start());
+    for (std::size_t i = 1; i < MidiRevisionPlayer::liveCapacity; ++i)
+    {
+        clip = PreparedMidiClip::prepare(document, first);
+        CHECK(player.publish(clip));
+        guardRender(player, 100, block);
+        guardRender(player, 1, block);
+    }
+    clip = PreparedMidiClip::prepare(document, first);
+    CHECK(!player.publish(clip) && clip);
+    for (std::size_t i = 1; i < MidiRevisionPlayer::liveCapacity; ++i)
+        CHECK(player.collectRetired());
+    CHECK(!player.collectRetired() && player.publish(clip));
+
+    MidiSource dense;
+    for (std::uint32_t id = 1; id < 1150; ++id)
+        dense.notes.push_back({id, 0, 4, 1, 40, 100});
+    auto burst = projectWith(std::move(dense), 4);
+    MidiRevisionPlayer overflow(track, first, 48000, 120);
+    clip = PreparedMidiClip::prepare(burst, first);
+    CHECK(overflow.publish(clip) && overflow.start());
+    guardRender(overflow, 64, block);
+    CHECK(block.overflow && !overflow.playing() && block.count == block.storage.size());
+    CHECK(block.storage.back().event.kind == engine::EventKind::replaceClip && block.storage.back().event.generation == 0);
+}
+
+void rapidEdits()
+{
+    MidiSource source;
+    for (std::uint32_t id = 1; id <= 4096; ++id)
+        source.notes.push_back({id, (id - 1) * 12, 8, 1, 60, 100});
+    auto document = projectWith(std::move(source), 61440);
+    MidiEditService service(document);
+    const auto saved = service.view(first)->revision;
+    const auto stale = target(service);
+    for (unsigned i = 0; i < 160; ++i)
+        CHECK(apply(service, AdjustNotes{{1, 100, 3000}, 0, 0, 0, 80 + static_cast<int>(i % 2)}).status
+                   == MidiEditStatus::applied);
+    const auto compiled = PreparedMidiClip::prepare(document, first);
+    CHECK(compiled && compiled->eventCount() == 8192);
+    CHECK(std::get<MidiSource>(*saved->data).notes[0].velocity == 100);
+    const MidiEdit invalidated = DeleteNotes{{4096}};
+    CHECK(service.commit(stale, std::span(&invalidated, 1)).status == MidiEditStatus::staleRevision);
+    for (std::size_t i = 0; i < MidiEditService::undoLimit; ++i)
+        CHECK(service.undo().status == MidiEditStatus::applied);
+    CHECK(service.undo().status == MidiEditStatus::noChange);
+    for (std::size_t i = 0; i < MidiEditService::undoLimit; ++i)
+        CHECK(service.redo().status == MidiEditStatus::applied);
+
+    auto tiny = projectWith({{{1, 0, 4, 1, 40, 110}}}, 4);
+    MidiRevisionPlayer player(track, first, 48000, 120);
+    auto pending = PreparedMidiClip::prepare(tiny, first);
+    CHECK(player.publish(pending) && player.start());
+    std::atomic<bool> done{false};
+    std::atomic<unsigned> count{0};
+    std::jthread rendering([&]
+    {
+        MidiBlock output;
+        while (!done.load(std::memory_order_acquire))
+        {
+            guardRender(player, 64, output);
+            count.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+    MidiEditService edits(tiny);
+    for (unsigned i = 0; i < 300; ++i)
+    {
+        CHECK(apply(edits, AdjustNotes{{1}, 0, 0, 0, 70 + static_cast<int>(i % 2)}).status == MidiEditStatus::applied);
+        pending = PreparedMidiClip::prepare(tiny, first);
+        while (!player.publish(pending))
+        {
+            player.collectRetired();
+            std::this_thread::yield();
+        }
+        player.collectRetired();
+    }
+    done.store(true, std::memory_order_release);
+    rendering.join();
+    CHECK(count.load() > 0);
+    MidiBlock block;
+    for (int i = 0; i < 3; ++i)
+        guardRender(player, 64, block);
+    CHECK(player.activeRevision() == target(edits).revision);
+}
+
+double peakRam()
+{
+#if JUCE_MAC || JUCE_LINUX
+    rusage usage {};
+    if (getrusage(RUSAGE_SELF, &usage) != 0)
+        return -1;
+    #if JUCE_MAC
+    return static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0);
+    #else
+    return static_cast<double>(usage.ru_maxrss) / 1024.0;
+    #endif
+#else
+    return -1;
+#endif
+}
+
+template <std::size_t N>
+void printTimes(const char* label, std::array<double, N>& times)
+{
+    double total = 0;
+    for (const auto t : times)
+        total += t;
+    std::sort(times.begin(), times.end());
+    std::printf("%s,%.3f,%.3f,%.3f\n", label, total / N, times[(N * 95 + 99) / 100 - 1], times.back());
+}
+
+void benchmark()
+{
+    using Clock = std::chrono::steady_clock;
+    using Micros = std::chrono::duration<double, std::micro>;
+    constexpr unsigned count = 4096, edits = 64, frames = 256, blocks = 2048;
+    const auto baselineRam = peakRam();
+    MidiSource source;
+    for (std::uint32_t id = 1; id <= count; ++id)
+        source.notes.push_back({id, (id - 1) * 12, 8, 1, 60, 100});
+    auto document = projectWith(std::move(source), 61440);
+    MidiEditService service(document);
+
+    std::array<double, edits> editTimes{}, prepareTimes{};
+    for (unsigned i = 0; i < edits; ++i)
+    {
+        const auto start = Clock::now();
+        CHECK(apply(service, AdjustNotes{{1, 400, 4000}, 0, 0, 0, 70 + static_cast<int>(i % 2)}).status
+              == MidiEditStatus::applied);
+        const auto edited = Clock::now();
+        const auto compiled = PreparedMidiClip::prepare(document, first);
+        const auto finished = Clock::now();
+        CHECK(compiled && compiled->eventCount() == count * 2);
+        editTimes[i] = Micros(edited - start).count();
+        prepareTimes[i] = Micros(finished - edited).count();
+    }
+    const auto beforeFreeze = Clock::now();
+    const auto frozen = document.snapshot();
+    const auto freeze = Micros(Clock::now() - beforeFreeze).count();
+    CHECK(frozen && frozen->clips.current(content)->data == document.clips.current(content)->data);
+    const auto peakEditRam = peakRam();
+
+    // Feed identical event blocks to the engine in each run. In the baseline,
+    // events are prepared in advance outside the timed section.
+    MidiRevisionPlayer precomputed(track, first, 48000, 120), livePlayer(track, first, 48000, 120);
+    auto compiled = PreparedMidiClip::prepare(document, first);
+    CHECK(precomputed.publish(compiled) && precomputed.start());
+    compiled = PreparedMidiClip::prepare(document, first);
+    CHECK(livePlayer.publish(compiled) && livePlayer.start());
+    std::vector<std::vector<engine::TimedEvent>> offline;
+    offline.reserve(blocks);
+    MidiBlock block;
+    for (unsigned i = 0; i < blocks; ++i)
+    {
+        precomputed.render(frames, block);
+        CHECK(!block.overflow);
+        const auto events = block.events();
+        offline.emplace_back(events.begin(), events.end());
+    }
+
+    engine::AudioEngine baseline(48000), combined(48000);
+    auto basePlan = engine::RenderPlan::prepare(document);
+    auto livePlan = engine::RenderPlan::prepare(document);
+    CHECK(baseline.publish(basePlan.plan) == engine::PublishResult::accepted);
+    CHECK(combined.publish(livePlan.plan) == engine::PublishResult::accepted);
+    std::array<float, frames> baseLeft{}, baseRight{}, liveLeft{}, liveRight{};
+    engine::MeterFrame meter;
+    std::array<double, blocks - 32> baseTimes{}, combinedTimes{};
+    for (unsigned i = 0; i < blocks; ++i)
+    {
+        auto start = Clock::now();
+        CHECK(baseline.process({baseLeft.data(), baseRight.data(), frames}, offline[i]) == engine::ProcessResult::ok);
+        const auto baseElapsed = Micros(Clock::now() - start).count();
+        baseline.readMeter(meter);
+
+        start = Clock::now();
+        livePlayer.render(frames, block);
+        CHECK(combined.process({liveLeft.data(), liveRight.data(), frames}, block.events()) == engine::ProcessResult::ok);
+        const auto combinedElapsed = Micros(Clock::now() - start).count();
+        combined.readMeter(meter);
+        CHECK(baseLeft == liveLeft && baseRight == liveRight);
+        if (i >= 32)
+        {
+            baseTimes[i - 32] = baseElapsed;
+            combinedTimes[i - 32] = combinedElapsed;
+        }
+    }
+    std::puts("measurement,mean_us,p95_us,worst_us");
+    printTimes("three-note gesture on 4096-note clip", editTimes);
+    printTimes("prepare MIDI playback snapshot", prepareTimes);
+    printTimes("engine only", baseTimes);
+    printTimes("engine plus clip player", combinedTimes);
+    std::printf("validated project snapshot,%.3f us\n", freeze);
+    std::printf("retained MIDI note payload,%.2f MiB\n", count * (edits + 1) * sizeof(MidiNote) / (1024.0 * 1024.0));
+    std::printf("peak RSS baseline,%.2f MiB\npeak RSS after edits and freeze,%.2f MiB\n", baselineRam, peakEditRam);
+}
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 2 && juce::String(argv[1]) == "--bench")
+    {
+        benchmark();
+        return 0;
+    }
+    gesturesAndValidation();
+    linkedAndIndependent();
+    recordedTake();
+    playbackHandoff();
+    oneShotAndTrim();
+    boundedHandoff();
+    rapidEdits();
+    std::puts("PASS: grouped MIDI edits, quantization, clipboard, stale revisions, undo/redo, linked and independent clips, save/reopen, take conversion");
+    std::puts("PASS: sample-offset loop adoption, one-shot retention, note cleanup with chords, bounded rapid handoffs and zero callback heap operations");
+}
