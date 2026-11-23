@@ -25,7 +25,10 @@ public:
     juce::var state() const;
     void tick();
     void stop();
-    void requestQuit(juce::Component& parent, std::function<void()> quit);
+    void requestQuit(juce::Component& parent, std::function<void(bool)> completion);
+    using StyleAssignment = std::function<juce::var(const juce::var&, const project::ClipInstance*,
+                                                   const project::ClipRevision*)>;
+    void setStyleAssignment(StyleAssignment callback) { assignStyle = std::move(callback); }
     juce::Result openFrom(const juce::File& file);
     juce::Result saveTo(const juce::File& file);
 
@@ -47,6 +50,7 @@ private:
     LiveControls& legacy;
     std::function<bool()> ensureAudio;
     Publish publish;
+    StyleAssignment assignStyle;
     project::ProjectDocument document;
     std::unique_ptr<project::MidiEditService> service;
     std::optional<project::MidiClipboard> clipboard;

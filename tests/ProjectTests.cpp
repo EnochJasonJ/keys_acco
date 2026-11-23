@@ -3,6 +3,7 @@
 #include "StyleFile.h"
 #include "ProjectSchedulerFixture.h"
 #include "project/LegacyStyleAdapter.h"
+#include "project/ArrangerClipAssignment.h"
 #include "project/ProjectFile.h"
 #include <chrono>
 #include <cmath>
@@ -321,6 +322,152 @@ public:
     int getInputLatencyInSamples() override { return 0; }
 };
 
+void testDrumAssignment()
+{
+    auto style = StyleTimeline::starter();
+    style.notes.push_back({bassTrack, 0, 100, 40, 90});
+    const auto original = style;
+    const ClipInstance clip{InstanceId{1}, ContentId{1}, 120, barTicks, true};
+    const ClipRevision revision(RevisionId{1}, barTicks + 240,
+        MidiSource{{{1, 113, 20, 1, 36, 109}, {2, 361, 57, 1, 38, 74},
+                    {3, barTicks + 119, 20, 1, 42, 43}, {4, barTicks + 120, 10, 1, 42, 42}}});
+    CHECK(assignDrumClip(style, mainASection, clip, revision).wasOk());
+    const std::vector<StyleNote> expected{{bassTrack, 0, 100, 40, 90}, {drumsTrack, 0, 13, 36, 109},
+                                          {drumsTrack, 241, 57, 38, 74}, {drumsTrack, barTicks - 1, 1, 42, 43}};
+    CHECK(style.notes == expected);
+    CHECK(style.bars[0].recordedTracks == (1u << drumsTrack));
+    CHECK(style.bars[0].bass == original.bars[0].bass && style.assignments == original.assignments);
+    CHECK(style.bars[1].recordedTracks == original.bars[1].recordedTracks);
+    auto decoded = decodeStyle(encodeStyle(style));
+    CHECK(decoded && decoded->notes == expected);
+    CHECK(assignDrumClip(style, mainASection, clip, revision).wasOk() && style.notes == expected);
+
+    auto overlap = original;
+    overlap.assignments[mainBSection] = overlap.assignments[mainASection];
+    CHECK(assignDrumClip(overlap, mainASection, clip, revision).failed() && overlap.notes == original.notes);
+    auto invalidClip = clip;
+    invalidClip.length = barTicks - 1;
+    CHECK(assignDrumClip(style, mainASection, invalidClip, revision).failed() && style.notes == expected);
+    const ClipRevision controller(RevisionId{2}, revision.length, MidiSource{{}, {{1, 0, 0xb0, 64, 127}}});
+    CHECK(assignDrumClip(style, mainASection, clip, controller).failed());
+    const ClipRevision invalid(RevisionId{3}, revision.length, MidiSource{{{1, 0, 0, 1, 36, 127}}});
+    CHECK(assignDrumClip(style, mainASection, clip, invalid).failed());
+    auto full = original;
+    full.notes.assign(StyleTimeline::maxNotes, {bassTrack, 0, 1, 40, 90});
+    CHECK(assignDrumClip(full, mainASection, clip, revision).failed());
+    CHECK(full.notes.size() == StyleTimeline::maxNotes);
+
+    LiveControls commands;
+    commands.setBinding(LiveControls::startStop, MidiTrigger{0xfa, 0});
+    CHECK(commands.beginStyleEdit());
+    commands.command(LiveControls::startStop);
+    commands.handle({0, 1, {0xfa}});
+    commands.stop();
+    CHECK(!commands.isPlaying() && !commands.beginStyleEdit());
+    commands.endStyleEdit();
+    commands.handle({0, 1, {0xfa}});
+    CHECK(commands.isPlaying() && !commands.beginStyleEdit());
+
+    // A standalone decoded style drives the production arranger without a project owner.
+    for (int i = 0; i < 12; ++i)
+        commands.command(LiveControls::tempoUp);
+    decoded->bars[0].recordedTracks |= 1u << bassTrack;
+    std::erase_if(decoded->notes, [](const auto& note) { return note.track == bassTrack; });
+    TestDevice device;
+    Arranger arranger(commands);
+    arranger.replaceTimeline(*decoded);
+    arranger.audioDeviceAboutToStart(&device);
+    std::array<float, 256> samples{};
+    float* outputs[] = {samples.data()};
+    arranger.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 1, 256, {});
+    CHECK(arranger.activeSection() == mainASection);
+    CHECK(std::any_of(samples.begin(), samples.end(), [](float sample) { return sample != 0; }));
+    for (int block = 0; block < 375; ++block)
+        arranger.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 1, 256, {});
+    CHECK(arranger.activeSection() == mainASection && arranger.timelineTick() < 20);
+    CHECK(std::any_of(samples.begin(), samples.end(), [](float sample) { return sample != 0; }));
+    commands.stop();
+    arranger.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 1, 256, {});
+    CHECK(std::all_of(samples.begin(), samples.end(), [](float sample) { return sample == 0; }));
+}
+
+void testAssignedSectionTransitions()
+{
+    auto style = StyleTimeline::starter();
+    style.bars.resize(8);
+    for (auto& bar : style.bars)
+        bar.recordedTracks |= 1u << bassTrack;
+
+    const ClipInstance loop{InstanceId{1}, ContentId{1}, 0, barTicks, true};
+    const ClipRevision beat(RevisionId{1}, barTicks, MidiSource{{{1, 1440, 96, 1, 36, 108}}});
+    for (int section = 0; section < sectionCount; ++section)
+        CHECK(assignDrumClip(style, static_cast<Section>(section), loop, beat).wasOk());
+
+    // The Fill prefix must be skipped if entered at beat two.
+    style.notes.push_back({drumsTrack, 3 * barTicks, 60, 38, 127});
+    auto twoBars = style;
+    twoBars.assignments[breakSection] = {6, 7};
+    auto longClip = loop;
+    longClip.length = 2 * barTicks;
+    const ClipRevision longBeat(RevisionId{1}, 2 * barTicks, MidiSource{{{1, 191, 97, 1, 42, 63}}});
+    CHECK(assignDrumClip(twoBars, breakSection, longClip, longBeat).wasOk());
+    CHECK(twoBars.bars[7].recordedTracks & (1u << drumsTrack));
+    CHECK((twoBars.notes.back() == StyleNote{drumsTrack, 6 * barTicks + 191, 97, 42, 63}));
+
+    LiveControls live;
+    for (int i = 0; i < 12; ++i)
+        live.command(LiveControls::tempoUp);
+    Arranger arranger(live);
+    arranger.replaceTimeline(twoBars);
+    TestDevice device;
+    arranger.audioDeviceAboutToStart(&device);
+    std::array<float, 257> samples{};
+    float* outputs[] = {samples.data()};
+    const auto render = [&](int frames)
+    {
+        float peak = 0;
+        while (frames > 0)
+        {
+            const int count = std::min(frames, static_cast<int>(samples.size()));
+            arranger.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 1, count, {});
+            for (int i = 0; i < count; ++i)
+                peak = std::max(peak, std::abs(samples[static_cast<std::size_t>(i)]));
+            frames -= count;
+        }
+        return peak;
+    };
+    constexpr int barFrames = 96000;
+    live.command(LiveControls::intro);
+    CHECK(render(24001) == 0 && arranger.activeSection() == introSection);
+    CHECK(render(13000) > 0);
+    render(barFrames - 37000);
+    CHECK(arranger.activeSection() == mainASection);
+
+    render(24000);
+    live.command(LiveControls::fill);
+    CHECK(render(64) == 0 && arranger.activeSection() == fillSection);
+    CHECK(render(13000) > 0);
+    render(barFrames - 37064);
+    CHECK(arranger.activeSection() == mainASection);
+
+    live.command(LiveControls::mainB);
+    render(barFrames);
+    CHECK(arranger.activeSection() == mainBSection);
+    live.command(LiveControls::mainC);
+    render(barFrames);
+    CHECK(arranger.activeSection() == mainCSection);
+    live.command(LiveControls::breakBar);
+    render(barFrames);
+    CHECK(arranger.activeSection() == breakSection);
+    CHECK(render(barFrames) > 0 && arranger.activeSection() == breakSection);
+    CHECK(render(barFrames) == 0 && arranger.activeSection() == mainCSection);
+    live.command(LiveControls::ending);
+    render(barFrames);
+    CHECK(arranger.activeSection() == endingSection);
+    render(barFrames);
+    CHECK(!live.isPlaying() && arranger.activeSection() == -1 && render(257) == 0);
+}
+
 void testLegacyTrace(const StyleTimeline& reference, const ProjectDocument& migrated)
 {
     const auto restored = LegacyStyleAdapter::timeline(migrated);
@@ -558,6 +705,8 @@ int main(int argc, char** argv)
     }
     const auto legacy = legacyStyle();
     const auto imported = testLegacyImports(legacy);
+    testDrumAssignment();
+    testAssignedSectionTransitions();
     testDocument();
     testFixture(imported);
     testLegacyTrace(legacy, imported);

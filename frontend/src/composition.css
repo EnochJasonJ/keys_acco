@@ -38,3 +38,15 @@
   .comp-list button small { display: none; }
   .comp-top { flex-wrap: wrap; }
 }
+
+.comp-clip-links label { display: grid; gap: 4px; }
+.comp-assignment-dialog {
+  max-width: min(390px, calc(100vw - 32px));
+  color: #e2e2e6;
+  background: #303034;
+  border: 1px solid #62626c;
+  border-radius: 5px;
+  padding: 16px;
+}
+.comp-assignment-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.comp-assignment-dialog h3 { margin-top: 0; }

@@ -57,3 +57,20 @@ export function subscribePlayhead(listener: (playing: boolean, tick: number) => 
   });
   return () => backend.removeEventListener(token);
 }
+
+export type AssignmentStatus = {
+  generation: number; style: string; canUndo: boolean; canRedo: boolean; message: string;
+  first?: number; last?: number; replaces?: boolean;
+};
+
+export async function arrangerAssignment(
+  action: 'Status' | 'Inspect' | 'Commit' | 'Undo' | 'Redo', epoch: number, target?: ClipTarget,
+  section = 0, generation?: number,
+) {
+  const result = await native(1, { type: 'composition', version: 1, action: `styleAssignment${action}`,
+    epoch, target, section, generation, part: 'drums', replace: action === 'Commit' }) as
+    ({ok: boolean; error?: string} & Partial<AssignmentStatus>) | undefined;
+  if (!result?.ok) throw new Error(result?.error || 'Keys could not change the arranger assignment');
+  if (typeof result.generation !== 'number') throw new Error('Keys returned invalid assignment status');
+  return result as AssignmentStatus;
+}

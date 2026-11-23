@@ -43,6 +43,8 @@ public:
         return Action::wait;
     }
 
+    void resetRequest() noexcept { phase = Phase::idle; }
+
     bool pending() const noexcept { return phase != Phase::idle; }
 
 private:

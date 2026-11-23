@@ -118,7 +118,7 @@ export type Edit =
   | { type: 'selectRange'; first: number; last: number }
   | { type: 'armTrack'; track: Track }
   | { type: 'selectSection'; section: Section; showRange?: boolean }
-  | { type: 'assignRange' | 'addBar' | 'openStyle' | 'saveStyle' | 'record' };
+  | { type: 'assignRange' | 'addBar' | 'openStyle' | 'saveStyle' | 'saveStyleAs' | 'record' };
 
 function isProject(value: unknown): value is Project {
   if (!record(value) || !Number.isInteger(value.revision) || !record(value.style)) return false;

@@ -46,6 +46,8 @@ public:
         int next;
         do
         {
+            if ((previous & styleEditBit) != 0)
+                return;
             if (command == startStop)
                 next = (previous & playingBit) == 0 ? playingBit : 0;
             else if (command == intro)
@@ -64,8 +66,16 @@ public:
     }
 
     bool isPlaying() const noexcept { return (transport.load(std::memory_order_relaxed) & playingBit) != 0; }
-    int queuedSection() const noexcept { return transport.load(std::memory_order_relaxed) >> sectionShift; }
-    void stop() noexcept { transport.store(0, std::memory_order_relaxed); }
+    int queuedSection() const noexcept { return (transport.load(std::memory_order_relaxed) & ~styleEditBit) >> sectionShift; }
+    void stop() noexcept { transport.fetch_and(styleEditBit, std::memory_order_relaxed); }
+
+    bool beginStyleEdit() noexcept
+    {
+        int stopped = 0;
+        return transport.compare_exchange_strong(stopped, styleEditBit, std::memory_order_acq_rel);
+    }
+
+    void endStyleEdit() noexcept { transport.fetch_and(~styleEditBit, std::memory_order_release); }
 
     bool takeImmediateFill() noexcept
     {
@@ -77,7 +87,7 @@ public:
 
     int takeQueuedSection() noexcept
     {
-        const auto state = transport.fetch_and(playingBit | immediateFillBit, std::memory_order_relaxed);
+        const auto state = transport.fetch_and(playingBit | immediateFillBit | styleEditBit, std::memory_order_relaxed);
         if ((state & playingBit) == 0)
             return -1;
         return state >> sectionShift;
@@ -136,7 +146,12 @@ public:
                     if (status == 0xfc)
                         stop();
                     else
-                        transport.fetch_or(playingBit, std::memory_order_relaxed);
+                    {
+                        auto previous = transport.load(std::memory_order_relaxed);
+                        while ((previous & styleEditBit) == 0
+                               && !transport.compare_exchange_weak(previous, previous | playingBit,
+                                                                   std::memory_order_relaxed)) {}
+                    }
                 }
                 return;
             }
@@ -169,6 +184,7 @@ public:
 private:
     static int encode(MidiTrigger trigger) noexcept { return (trigger.status << 8) | trigger.number; }
 
+    static constexpr int styleEditBit = 1 << 8;
     static constexpr int playingBit = 1;
     static constexpr int immediateFillBit = 2;
     static constexpr int sectionShift = 2;
@@ -188,6 +204,16 @@ public:
         replaceTimeline(StyleTimeline::starter());
     }
 
+    struct PlaybackEvent { int tick, track, pitch, velocity, id; };
+    struct PreparedTimeline
+    {
+        std::vector<StyleBar> bars;
+        std::array<BarRange, sectionCount> assignments;
+        std::array<std::vector<PlaybackEvent>, StyleTimeline::maxBars> events;
+    };
+    static PreparedTimeline prepareTimeline(const StyleTimeline& timeline);
+    // The caller disconnects playback before swapping and retires the old buffers.
+    void swapTimeline(PreparedTimeline& prepared) noexcept;
     // Replacing the source data requires a disconnected audio callback.
     void replaceTimeline(const StyleTimeline& timeline);
     void prepareRecording(BarRange range, int track);
@@ -236,7 +262,6 @@ private:
     float nextSample() noexcept;
 
     LiveControls& live;
-    struct PlaybackEvent { int tick, track, pitch, velocity, id; };
 
     std::vector<StyleBar> bars;
     std::array<std::vector<PlaybackEvent>, StyleTimeline::maxBars> events;

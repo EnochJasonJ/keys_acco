@@ -205,6 +205,7 @@ export function Arrange({ transport, recordSlot }: { transport: Transport | unde
       <div>
         <button disabled={playing || recording} onClick={() => edit({ type: 'openStyle' })}><Icon name="folder" /> Open Style</button>
         <button disabled={recording} onClick={() => edit({ type: 'saveStyle' })}><Icon name="save" /> Save Style</button>
+        <button disabled={recording} onClick={() => edit({ type: 'saveStyleAs' })}>Save Style As</button>
         <button disabled={playing || recording || count >= 64} onClick={() => edit({ type: 'addBar' })}><Icon name="plus" /> Bar</button>
         <button aria-label="Zoom out" disabled={zoom <= 68} onClick={() => setZoom(Math.max(68, zoom - 24))}><Icon name="zoomOut" /></button>
         <button aria-label="Zoom in" disabled={zoom >= 256} onClick={() => setZoom(Math.min(256, zoom + 24))}><Icon name="zoomIn" /></button>

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { compositionRequest, subscribeComposition, subscribePlayhead } from './compositionBridge';
-import type { Action, ClipTarget, CompositionState } from './compositionBridge';
+import { arrangerAssignment, compositionRequest, subscribeComposition, subscribePlayhead } from './compositionBridge';
+import type { AssignmentStatus, Action, ClipTarget, CompositionState } from './compositionBridge';
 import { PianoEditor } from './PianoEditor';
 import { Icon } from './Icon';
 import './composition.css';
 
+const arrangerSections = ['Main A', 'Main B', 'Intro', 'Fill', 'Ending', 'Main C', 'Break'];
+const sectionOrder = [0, 1, 5, 2, 3, 6, 4];
 const grids = [960, 480, 240, 120, 60];
 const clipBars = [1, 2, 4, 8, 16];
 const shortcut = (target: EventTarget | null) => target instanceof Element && target.closest('input, select, textarea, [contenteditable]');
@@ -26,6 +28,67 @@ export function CompositionView({ close }: { close: () => void }) {
   const cursor = useRef(0);
   const current = useRef<CompositionState | undefined>(undefined);
   const live = useRef(true);
+
+  const [assignment, setAssignment] = useState<AssignmentStatus>();
+  const [assignmentPending, setAssignmentPending] = useState(false);
+  const [offered, setOffered] = useState<{ status: AssignmentStatus; epoch: number; target: ClipTarget; section: number }>();
+  const [section, setSection] = useState(0);
+  const assignmentDialog = useRef<HTMLDialogElement>(null);
+  const assignButton = useRef<HTMLButtonElement>(null);
+  const assignmentBusy = useRef(false);
+  const restoreAssignmentFocus = useRef(false);
+
+  useEffect(() => {
+    if (state?.epoch === undefined) return;
+    let active = true;
+    void arrangerAssignment('Status', state.epoch).then(status => {
+      if (active) setAssignment(status);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [state?.epoch]);
+
+  useEffect(() => {
+    if (offered && !assignmentDialog.current?.open) assignmentDialog.current?.showModal();
+  }, [offered]);
+
+  useEffect(() => {
+    if (!offered && !assignmentPending && restoreAssignmentFocus.current) {
+      restoreAssignmentFocus.current = false;
+      assignButton.current?.focus();
+    }
+  }, [offered, assignmentPending]);
+
+  function closeAssignment() {
+    restoreAssignmentFocus.current = true;
+    setOffered(undefined);
+  }
+
+  async function changeAssignment(action: 'Inspect' | 'Commit' | 'Undo' | 'Redo') {
+    const project = current.current;
+    if (!project || assignmentBusy.current || sent.current) return;
+    const source = action === 'Commit' ? offered?.target : project.clip;
+    if ((action === 'Inspect' || action === 'Commit') && !source) return;
+    const target = source ? { id: source.id, content: source.content, revision: source.revision } : undefined;
+    assignmentBusy.current = true;
+    setAssignmentPending(true);
+    setError('');
+    try {
+      const status = await arrangerAssignment(action, offered?.epoch ?? project.epoch, target,
+        offered?.section ?? section, offered?.status.generation ?? assignment?.generation);
+      if (!live.current) return;
+      setAssignment(status);
+      if (action === 'Inspect' && target) setOffered({ status, epoch: project.epoch, target, section });
+      if (action === 'Commit') closeAssignment();
+    } catch (reason) {
+      if (live.current) {
+        if (action === 'Commit') closeAssignment();
+        setError(String((reason as Error).message ?? reason));
+      }
+    } finally {
+      assignmentBusy.current = false;
+      if (live.current) setAssignmentPending(false);
+    }
+  }
 
   function receive(next: CompositionState) {
     if (!live.current || (current.current && next.revision <= current.current.revision)) return;
@@ -73,14 +136,14 @@ export function CompositionView({ close }: { close: () => void }) {
 
   const clip = state?.clip;
   const ids = [...selected];
-  const disabled = !state || state.busy || submitting;
+  const disabled = !state || state.busy || submitting || assignmentPending;
   const noteDisabled = disabled || !clip || ids.length === 0;
   const launch = () => void send({ action: playing ? 'stop' : 'play' });
   const ask = (action: 'new' | 'open') => state?.dirty ? setDiscard(action) : void send({ action });
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.isComposing || shortcut(event.target)) return;
+      if (offered || event.defaultPrevented || event.isComposing || shortcut(event.target)) return;
       const meta = event.metaKey || event.ctrlKey;
       const key = event.key.toLowerCase();
       let action: Action | undefined;
@@ -127,6 +190,19 @@ export function CompositionView({ close }: { close: () => void }) {
       <button onClick={() => { const action = discard; setDiscard(undefined); void send({ action, discard: true }); }}>Discard changes</button>
     </div>}
     {(error || state?.fileError) && <p className="comp-notice" role="alert">{error || state?.fileError}</p>}
+    {assignment?.message && <p className="comp-notice" role="status">{assignment.message}</p>}
+    {offered && <dialog ref={assignmentDialog} className="comp-assignment-dialog"
+      aria-labelledby="assignment-title" onCancel={event => { event.preventDefault(); if (!assignmentPending) closeAssignment(); }}>
+      <h3 id="assignment-title">Assign to Arranger</h3>
+      <p>{offered.status.style} · {arrangerSections[offered.section]} · Drums</p>
+      <p>{offered.status.first === offered.status.last ? `Bar ${offered.status.first}`
+        : `Bars ${offered.status.first}–${offered.status.last}`}. {offered.status.replaces ? "This replaces the existing Drums pattern." : "This adds a Drums pattern."}</p>
+      <p>Assign again to use later piano-roll edits.</p>
+      <div className="comp-group">
+        <button autoFocus disabled={assignmentPending} onClick={closeAssignment}>Cancel</button>
+        <button disabled={assignmentPending} onClick={() => void changeAssignment('Commit')}>{offered.status.replaces ? 'Replace Drums' : 'Assign Drums'}</button>
+      </div>
+    </dialog>}
     <div className="comp-workspace">
       <aside className="comp-sidebar">
         <h3>Tracks</h3>
@@ -159,6 +235,17 @@ export function CompositionView({ close }: { close: () => void }) {
           <button onClick={() => void send({ action: 'link' })} disabled={disabled}>Add linked copy</button>
           {state?.clips.some(item => item.id === clip.id && item.linked) &&
             <button onClick={() => void send({ action: 'independent' })} disabled={disabled}>Make independent</button>}
+          <label>Arranger section
+            <select value={section} onChange={event => setSection(Number(event.target.value))} disabled={disabled}>
+              {sectionOrder.map(index => <option key={index} value={index}>{arrangerSections[index]}</option>)}
+            </select>
+          </label>
+          <button ref={assignButton} disabled={disabled || state?.tracks.find(track => track.id === state.track)?.instrument !== 'Drums'}
+            onClick={() => void changeAssignment('Inspect')}>Assign to Arranger</button>
+        </div>}
+        {(assignment?.canUndo || assignment?.canRedo) && <div className="comp-clip-links">
+          <button disabled={disabled || !assignment.canUndo} onClick={() => void changeAssignment('Undo')}>Undo assignment</button>
+          <button disabled={disabled || !assignment.canRedo} onClick={() => void changeAssignment('Redo')}>Redo assignment</button>
         </div>}
       </aside>
       <section className="comp-editor" aria-label="Editable piano roll">

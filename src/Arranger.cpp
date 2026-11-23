@@ -24,33 +24,43 @@ float envelope(float& level, float decay) noexcept
 }
 }
 
-void Arranger::replaceTimeline(const StyleTimeline& timeline)
+Arranger::PreparedTimeline Arranger::prepareTimeline(const StyleTimeline& timeline)
 {
-    bars = timeline.bars;
-    for (std::size_t i = 0; i < timeline.assignments.size(); ++i)
-        setRange(i, timeline.assignments[i]);
-
-    for (auto& list : events)
-        list.clear();
-    const int end = static_cast<int>(bars.size()) * StyleTimeline::ticksPerBar;
+    PreparedTimeline prepared {timeline.bars, timeline.assignments, {}};
+    const int end = static_cast<int>(prepared.bars.size()) * StyleTimeline::ticksPerBar;
     for (std::size_t i = 0; i < timeline.notes.size(); ++i)
     {
         const auto& note = timeline.notes[i];
         const auto append = [&](int tick, int velocity)
         {
             if (tick < end)
-                events[static_cast<std::size_t>(tick / StyleTimeline::ticksPerBar)]
+                prepared.events[static_cast<std::size_t>(tick / StyleTimeline::ticksPerBar)]
                     .push_back({ tick % StyleTimeline::ticksPerBar, note.track, note.pitch, velocity, static_cast<int>(i) });
         };
         append(note.tick, note.velocity);
         if (note.track == bassTrack)
             append(note.tick + note.length, 0);
     }
-    for (auto& list : events)
+    for (auto& list : prepared.events)
         std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b)
         {
             return a.tick < b.tick || (a.tick == b.tick && a.velocity == 0 && b.velocity != 0);
         });
+    return prepared;
+}
+
+void Arranger::swapTimeline(PreparedTimeline& prepared) noexcept
+{
+    bars.swap(prepared.bars);
+    events.swap(prepared.events);
+    for (std::size_t i = 0; i < prepared.assignments.size(); ++i)
+        setRange(i, prepared.assignments[i]);
+}
+
+void Arranger::replaceTimeline(const StyleTimeline& timeline)
+{
+    auto prepared = prepareTimeline(timeline);
+    swapTimeline(prepared);
 }
 
 void Arranger::prepareRecording(BarRange range, int track)

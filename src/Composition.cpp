@@ -146,41 +146,48 @@ Result Composition::saveTo(const juce::File& file)
     return result;
 }
 
-void Composition::requestQuit(juce::Component& parent, std::function<void()> quit)
+void Composition::requestQuit(juce::Component& parent, std::function<void(bool)> completion)
 {
     using Action = ProjectQuit::Action;
     using Choice = ProjectQuit::Choice;
     const auto action = quitRequest.request(choosing);
     if (action == Action::quit)
     {
-        quit();
+        quitRequest.resetRequest();
+        completion(true);
         return;
     }
     if (action != Action::confirm)
+    {
+        completion(false);
         return;
+    }
 
     juce::AlertWindow::showYesNoCancelBox(juce::MessageBoxIconType::WarningIcon,
         "Save changes to MIDI Project?", "Unsaved changes will be lost if you discard them.",
         "Save", "Discard", "Cancel", &parent, juce::ModalCallbackFunction::create(
         [this, life = std::weak_ptr<bool>(alive), parent = juce::Component::SafePointer(&parent),
-         quit = std::move(quit)](int button)
+         completion = std::move(completion)](int button)
         {
             if (life.expired())
                 return;
             const auto choice = button == 1 ? Choice::save : button == 2 ? Choice::discard : Choice::cancel;
             const auto next = quitRequest.choose(choice);
-            if (next == Action::quit)
-                quit();
             if (next != Action::save)
-                return;
-
-            const auto complete = [this, parent, quit](bool success)
             {
-                if (quitRequest.saved(success) == Action::quit)
-                    quit();
-                else if (fileError.isNotEmpty())
+                quitRequest.resetRequest();
+                completion(next == Action::quit);
+                return;
+            }
+
+            const auto complete = [this, parent, completion](bool success)
+            {
+                const bool approved = quitRequest.saved(success) == Action::quit;
+                quitRequest.resetRequest();
+                if (!approved && fileError.isNotEmpty())
                     juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                         "Could not save MIDI project", fileError, "OK", parent.getComponent());
+                completion(approved);
             };
 
             if (path == juce::File{})
@@ -526,6 +533,26 @@ var Composition::request(const var& value)
         return reply("This project changed. Retry in the current project.", true);
     if (choosing || quitRequest.pending())
         return reply("Finish the current project dialog first");
+
+    if (assignStyle && action.startsWith("styleAssignment"))
+    {
+        if (action == "styleAssignmentStatus" || action == "styleAssignmentUndo" || action == "styleAssignmentRedo")
+            return assignStyle(value, nullptr, nullptr);
+        if (action == "styleAssignmentInspect" || action == "styleAssignmentCommit")
+        {
+            const auto view = service->view(selectedClip);
+            const auto* track = findById(document.tracks, selectedTrack);
+            if (!track || track->instrument != Instrument::drums || !view)
+                return reply("Select a clip on a Drums track");
+            const auto fields = value["target"];
+            if (id<InstanceId>(fields["id"]) != view->target.instance
+                || id<ContentId>(fields["content"]) != view->target.content
+                || id<RevisionId>(fields["revision"]) != view->target.revision)
+                return reply("The selected clip changed. Inspect the assignment again.", true);
+            const auto* instance = document.clips.find(selectedClip);
+            return assignStyle(value, instance, view->revision.get());
+        }
+    }
 
     auto result = Result::ok();
     if (action == "new" || action == "open")

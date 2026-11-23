@@ -10,6 +10,7 @@
 #if KEYS_WEB_UI
 #include "WebTransport.h"
 #include "Composition.h"
+#include "project/ArrangerClipAssignment.h"
 #endif
 
 namespace
@@ -292,6 +293,12 @@ public:
 #endif
         showWorkspace(true);
 
+#if KEYS_WEB_UI
+        composition.setStyleAssignment([this](const auto& request, const auto* clip, const auto* revision)
+        {
+            return assignmentRequest(request, clip, revision);
+        });
+#endif
         refreshDevices();
         updateBinding();
         deviceChanges = juce::MidiDeviceListConnection::make([this] { refreshDevices(); });
@@ -321,11 +328,34 @@ public:
 
     void requestQuit()
     {
+        if (quitting || styleChooser || styleDecisionPending)
+            return;
+        if (take)
+        {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
+                "Recording in progress", "Stop recording before closing Keys.", "OK", this);
+            return;
+        }
+        quitting = true;
+        confirmStyleChanges([this](bool approved)
+        {
+            if (!approved)
+            {
+                quitting = false;
+                return;
+            }
 #if KEYS_WEB_UI
-        composition.requestQuit(*this, [] { juce::JUCEApplicationBase::quit(); });
+            composition.requestQuit(*this, [this](bool close)
+            {
+                if (close)
+                    juce::JUCEApplicationBase::quit();
+                else
+                    quitting = false;
+            });
 #else
-        juce::JUCEApplicationBase::quit();
+            juce::JUCEApplicationBase::quit();
 #endif
+        });
     }
 
     void paint(juce::Graphics& g) override
@@ -644,12 +674,12 @@ private:
                 return keys::transportResult(false, "Cannot add a bar during playback or beyond the style limit");
             addBarButton.onClick();
         }
-        else if (type == "openStyle" || type == "saveStyle")
+        else if (type == "openStyle" || type == "saveStyle" || type == "saveStyleAs")
         {
             if (type == "openStyle" && live.isPlaying())
                 return keys::transportResult(false, "Stop playback before opening a style");
             webFileStatus.clear();
-            chooseStyleFile(type == "saveStyle");
+            chooseStyleFile(type != "openStyle", type == "saveStyleAs");
         }
         else
             return keys::transportResult(false, "Unknown arranger request");
@@ -675,6 +705,8 @@ private:
         const auto type = request.getProperty("type", {}).toString();
         if (type == "composition")
             return composition.request(request);
+        if (quitting || styleDecisionPending || styleChooser)
+            return keys::transportResult(false, "Finish the current file dialog first");
         if (type == "getState")
             return keys::transportResult(true, {}, browser.initial(webState()));
 
@@ -722,8 +754,8 @@ private:
         arrangeTab.setToggleState(arranging, juce::dontSendNotification);
         midiTab.setToggleState(!arranging, juce::dontSendNotification);
 
-        for (auto* component : std::array<juce::Component*, 16> {
-                 &timelineTitle, &timelineStatus, &timelineViewport, &openStyleButton, &saveStyleButton,
+        for (auto* component : std::array<juce::Component*, 17> {
+                 &timelineTitle, &timelineStatus, &timelineViewport, &openStyleButton, &saveStyleButton, &saveStyleAsButton,
                  &firstBar, &lastBar, &targetSection, &assignBars, &recordButton, &recordStatus, &addBarButton,
                  &trackHeaders[0], &trackHeaders[1], &drumKeyGuide, &selectionLabel })
             component->setVisible(arranging);
@@ -759,6 +791,7 @@ private:
         zoomIn.setBounds(top.removeFromRight(31).reduced(1, 2));
         zoomOut.setBounds(top.removeFromRight(31).reduced(1, 2));
         addBarButton.setBounds(top.removeFromRight(61).reduced(1, 2));
+        saveStyleAsButton.setBounds(top.removeFromRight(100).reduced(1, 2));
         saveStyleButton.setBounds(top.removeFromRight(78).reduced(1, 2));
         openStyleButton.setBounds(top.removeFromRight(78).reduced(1, 2));
         timelineTitle.setBounds(top.withTrimmedLeft(6));
@@ -977,8 +1010,8 @@ private:
     {
         for (auto* label : { &timelineTitle, &timelineStatus, &recordStatus, &drumKeyGuide })
             label->setColour(juce::Label::textColourId, juce::Colour(0xffe8e5df));
-        for (auto* component : std::array<juce::Component*, 14> {
-                 &timelineTitle, &timelineStatus, &timelineViewport, &openStyleButton, &saveStyleButton,
+        for (auto* component : std::array<juce::Component*, 15> {
+                 &timelineTitle, &timelineStatus, &timelineViewport, &openStyleButton, &saveStyleButton, &saveStyleAsButton,
                  &firstBar, &lastBar, &targetSection, &assignBars, &recordTrack, &recordButton, &recordStatus, &addBarButton, &drumKeyGuide })
             addAndMakeVisible(component);
 
@@ -1011,10 +1044,12 @@ private:
 
         assignBars.onClick = [this]
         {
+            if (quitting || styleDecisionPending || styleChooser)
+                return;
             const auto index = static_cast<std::size_t>(targetSection.getSelectedId() - 1);
             style.assignments[index] = barSelection;
             arranger.setRange(index, barSelection);
-            styleDirty = true;
+            styleModified();
             timelineGrid.refresh();
             resized();
             updateTimelineStatus();
@@ -1022,6 +1057,7 @@ private:
         };
         openStyleButton.onClick = [this] { chooseStyleFile(false); };
         saveStyleButton.onClick = [this] { chooseStyleFile(true); };
+        saveStyleAsButton.onClick = [this] { chooseStyleFile(true, true); };
         recordTrack.addItem("Drums", drumsTrack + 1);
         recordTrack.addItem("Bass", bassTrack + 1);
         recordTrack.setSelectedId(drumsTrack + 1, juce::dontSendNotification);
@@ -1076,11 +1112,12 @@ private:
         };
         addBarButton.onClick = [this]
         {
-            if (style.bars.size() >= StyleTimeline::maxBars)
+            if (quitting || styleDecisionPending || styleChooser || take || live.isPlaying()
+                || style.bars.size() >= StyleTimeline::maxBars)
                 return;
             style.bars.push_back({ 0, 0, 0, 0 });
             replaceEngineStyle();
-            styleDirty = true;
+            styleModified();
             populateBarSelectors();
             const auto last = static_cast<int>(style.bars.size()) - 1;
             selectBars({ last, last });
@@ -1158,60 +1195,158 @@ private:
 #endif
     }
 
-    void chooseStyleFile(bool saving)
+    using StyleCompletion = std::function<void(bool)>;
+
+    void styleModified()
     {
-        if (styleChooser != nullptr)
+        styleDirty = true;
+        ++styleGeneration;
+#if KEYS_WEB_UI
+        assignmentHistory.reset();
+#endif
+    }
+
+    void confirmStyleChanges(StyleCompletion completion)
+    {
+        if (!styleDirty)
+        {
+            completion(true);
             return;
+        }
+        styleDecisionPending = true;
+        juce::AlertWindow::showYesNoCancelBox(juce::MessageBoxIconType::WarningIcon,
+            "Save changes to Live Arranger style?", "Save Style keeps the arranger patterns in a separate file.",
+            "Save Style", "Discard", "Cancel", this, juce::ModalCallbackFunction::create(
+            [safe = juce::Component::SafePointer<MainView>(this), completion = std::move(completion)](int button)
+            {
+                if (!safe)
+                    return;
+                if (button == 1)
+                {
+                    safe->saveStyle(false, [safe, completion](bool saved)
+                    {
+                        if (!safe)
+                            return;
+                        safe->styleDecisionPending = false;
+                        if (!saved && safe->styleSaveError.isNotEmpty())
+                            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                "Could not save style", safe->styleSaveError, "OK", safe.getComponent());
+                        completion(saved);
+                    });
+                    return;
+                }
+                safe->styleDecisionPending = false;
+                completion(button == 2);
+            }));
+    }
+
+    void chooseStyleFile(bool saving, bool saveAs = false)
+    {
+        if (styleChooser || styleDecisionPending || quitting || take)
+            return;
+        if (saving)
+        {
+            saveStyle(saveAs, [](bool) {});
+            return;
+        }
+        if (live.isPlaying())
+        {
+            showStyleError("Stop playback before opening a style");
+            return;
+        }
+        confirmStyleChanges([this](bool approved)
+        {
+            if (approved)
+                launchStyleChooser(false, [this](const juce::File& file)
+                {
+                    if (file != juce::File{})
+                        useStyleFile(file, false);
+                });
+        });
+    }
+
+    void saveStyle(bool saveAs, StyleCompletion completion)
+    {
+        styleSaveError.clear();
+        if (!saveAs && styleFile != juce::File{})
+        {
+            completion(useStyleFile(styleFile, true));
+            return;
+        }
+        launchStyleChooser(true, [this, completion = std::move(completion)](const juce::File& file)
+        {
+            completion(file != juce::File{} && useStyleFile(file, true));
+        });
+    }
+
+    void launchStyleChooser(bool saving, std::function<void(const juce::File&)> completion)
+    {
         styleChooser = std::make_unique<juce::FileChooser>(saving ? "Save style" : "Open style",
                                                            styleFile, "*.keysstyle");
         const auto flags = juce::FileBrowserComponent::canSelectFiles
             | (saving ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
                       : juce::FileBrowserComponent::openMode);
-        styleChooser->launchAsync(flags, [safe = juce::Component::SafePointer<MainView>(this), saving](const auto& chooser)
-        {
-            if (safe == nullptr)
-                return;
-            const auto file = chooser.getResult();
-            safe->styleChooser.reset();
-            if (file != juce::File())
-                safe->useStyleFile(file, saving);
-        });
+        styleChooser->launchAsync(flags,
+            [safe = juce::Component::SafePointer<MainView>(this), completion = std::move(completion)](const auto& chooser)
+            {
+                if (!safe)
+                    return;
+                const auto file = chooser.getResult();
+                auto completedChooser = std::move(safe->styleChooser);
+                completion(file);
+            });
     }
 
-    void useStyleFile(juce::File file, bool saving)
+    bool useStyleFile(juce::File file, bool saving)
     {
         if (take)
         {
-            showStyleError("Stop recording before changing style files");
-            return;
+            styleSaveError = "Stop recording before changing style files";
+            showStyleError(styleSaveError);
+            return false;
         }
         if (saving)
         {
             if (file.getFileExtension().isEmpty())
-                file = file.withFileExtension(".keysstyle");
-            if (!file.replaceWithText(juce::JSON::toString(encodeStyle(style))))
             {
-                showStyleError("Could not save style");
-                return;
+                file = file.withFileExtension(".keysstyle");
+                if (file.exists())
+                {
+                    styleSaveError = "Choose the existing .keysstyle file explicitly to overwrite it";
+                    showStyleError(styleSaveError);
+                    return false;
+                }
+            }
+            if (!file.hasFileExtension("keysstyle"))
+            {
+                styleSaveError = "Use a .keysstyle file for Live Arranger";
+                showStyleError(styleSaveError);
+                return false;
+            }
+            const auto json = juce::JSON::toString(encodeStyle(style));
+            if (json.getNumBytesAsUTF8() > 2 * 1024 * 1024 || !file.replaceWithText(json))
+            {
+                styleSaveError = "Could not save style";
+                showStyleError(styleSaveError);
+                return false;
             }
         }
         else
         {
-            if (live.isPlaying())
-            {
-                showStyleError("Stop playback before opening a style");
-                return;
-            }
             juce::var json;
             auto parsed = file.getSize() > 0 && file.getSize() <= 2 * 1024 * 1024
                 && juce::JSON::parse(file.loadFileAsString(), json).wasOk() ? decodeStyle(json) : std::nullopt;
             if (!parsed)
             {
                 showStyleError("Invalid style file");
-                return;
+                return false;
             }
-            style = std::move(*parsed);
-            replaceEngineStyle();
+            if (!installStyle(*parsed))
+            {
+                showStyleError("Stop playback before opening a style");
+                return false;
+            }
+            styleModified();
             populateBarSelectors();
             publishWebArrangement();
         }
@@ -1224,20 +1359,116 @@ private:
         if (webTransport != nullptr)
             webTransport->publishEditor(webEditorState());
 #endif
+        return true;
     }
+
+    bool installStyle(StyleTimeline& next)
+    {
+        auto prepared = Arranger::prepareTimeline(next);
+        if (take || !live.beginStyleEdit())
+            return false;
+        if (audioReady)
+            deviceRender.setArranger(nullptr);
+        arranger.swapTimeline(prepared);
+        std::swap(style, next);
+        if (audioReady)
+            deviceRender.setArranger(&arranger);
+        live.endStyleEdit();
+        return true;
+    }
+
+#if KEYS_WEB_UI
+    juce::var assignmentRequest(const juce::var& request, const keys::project::ClipInstance* clip,
+                                const keys::project::ClipRevision* revision)
+    {
+        const auto reply = [this](const juce::String& error, const juce::String& message = {}, int section = -1)
+        {
+            juce::var result = keys::transportResult(error.isEmpty(), error);
+            auto* state = result.getDynamicObject();
+            state->setProperty("generation", styleGeneration);
+            state->setProperty("style", styleName);
+            state->setProperty("canUndo", assignmentHistory.has_value() && assignmentApplied);
+            state->setProperty("canRedo", assignmentHistory.has_value() && !assignmentApplied);
+            state->setProperty("message", message);
+            if (section >= 0)
+            {
+                const auto range = style.assignments[static_cast<std::size_t>(section)];
+                state->setProperty("first", range.first + 1);
+                state->setProperty("last", range.last + 1);
+                const auto first = style.bars.begin() + range.first;
+                const auto last = style.bars.begin() + range.last + 1;
+                state->setProperty("replaces", std::any_of(first, last, [](const StyleBar& bar)
+                {
+                    return bar.kick != 0 || bar.snare != 0 || bar.hat != 0 || (bar.recordedTracks & (1u << drumsTrack));
+                }));
+            }
+            return result;
+        };
+        const auto action = request["action"].toString();
+        if (action == "styleAssignmentStatus")
+            return reply({});
+        if (quitting || styleChooser || styleDecisionPending || take || live.isPlaying())
+            return reply("Stop Live Arranger playback and recording before changing a pattern");
+        const auto generation = request["generation"];
+        const bool currentStyle = (generation.isInt() || generation.isInt64())
+            && static_cast<juce::int64>(generation) == styleGeneration;
+        if (action == "styleAssignmentUndo" || action == "styleAssignmentRedo")
+        {
+            if (!currentStyle || !assignmentHistory || assignmentApplied != (action == "styleAssignmentUndo"))
+                return reply("There is no matching assignment to restore");
+            if (!installStyle(*assignmentHistory))
+                return reply("Live Arranger started playing. Stop and try again.");
+            assignmentApplied = !assignmentApplied;
+        }
+        else
+        {
+            if (!request["section"].isInt() || request["part"].toString() != "drums")
+                return reply("Select an arranger section and the Drums part");
+            const auto section = static_cast<int>(request["section"]);
+            if (section < 0 || section >= sectionCount || !clip || !revision)
+                return reply("This section is unavailable for clip assignment");
+            if (action == "styleAssignmentCommit" &&
+                (!currentStyle || !request["replace"].isBool() || !static_cast<bool>(request["replace"])))
+                return reply("The style changed or replacement was not confirmed. Inspect the destination again.");
+            auto candidate = style;
+            const auto converted = keys::project::assignDrumClip(candidate, static_cast<Section>(section), *clip, *revision);
+            if (converted.failed())
+                return reply(converted.getErrorMessage());
+            if (action == "styleAssignmentInspect")
+                return reply({}, {}, section);
+            if (!installStyle(candidate))
+                return reply("Live Arranger started playing. Stop and try again.");
+            assignmentHistory = std::move(candidate);
+            assignmentApplied = true;
+            assignmentSection = section;
+        }
+        styleDirty = true;
+        ++styleGeneration;
+        timelineGrid.refresh();
+        updateRoll(true);
+        updateTimelineStatus();
+        publishWebArrangement();
+        if (webTransport)
+            webTransport->publishEditor(webEditorState());
+        return reply({}, assignmentApplied
+            ? "Assigned to " + juce::String(sectionNames[assignmentSection]) + juce::String::fromUTF8(" · Drums — Save Style to keep this change.")
+            : "Previous drum pattern restored. Save Style to keep this change.");
+    }
+#endif
 
     void replaceEngineStyle()
     {
+        auto prepared = Arranger::prepareTimeline(style);
         if (audioReady)
             deviceRender.setArranger(nullptr);
-        arranger.replaceTimeline(style);
+        arranger.swapTimeline(prepared);
         if (audioReady)
             deviceRender.setArranger(&arranger);
     }
 
     void startRecording()
     {
-        if (activeId.isEmpty() || live.isPlaying() || take || capturingRange)
+        if (quitting || styleDecisionPending || styleChooser || activeId.isEmpty() || live.isPlaying() || take || capturingRange)
             return;
         timerCallback();
         cancelLearn();
@@ -1282,7 +1513,7 @@ private:
         if (!recordOverflow && epoch > 0 && take->apply(style, stopTick))
         {
             replaceEngineStyle();
-            styleDirty = true;
+            styleModified();
             updateTimelineStatus();
             updateRoll(true);
             publishWebArrangement();
@@ -1385,6 +1616,7 @@ private:
 #endif
         openStyleButton.setEnabled(!playing && !recording);
         saveStyleButton.setEnabled(!recording);
+        saveStyleAsButton.setEnabled(!recording);
         addBarButton.setEnabled(!playing && !recording && style.bars.size() < StyleTimeline::maxBars);
         recordTrack.setEnabled(!recording);
         recordButton.setEnabled(recording || (!playing && activeId.isNotEmpty() && !capturingRange));
@@ -1778,6 +2010,14 @@ private:
     juce::String styleName { "Starter" };
     juce::File styleFile;
     bool styleDirty = false;
+    bool quitting = false, styleDecisionPending = false;
+    juce::String styleSaveError;
+    juce::int64 styleGeneration = 0;
+#if KEYS_WEB_UI
+    std::optional<StyleTimeline> assignmentHistory;
+    bool assignmentApplied = false;
+    int assignmentSection = mainASection;
+#endif
     std::optional<MidiTake> take;
     BarRange recordingRange { 0, 0 };
     bool recordOverflow = false;
@@ -1831,7 +2071,7 @@ private:
     PianoRollRuler pianoRuler { style };
     PianoRollKeys pianoKeys;
     juce::ComboBox firstBar, lastBar, targetSection, recordTrack;
-    juce::TextButton openStyleButton { "Open style" }, saveStyleButton { "Save style" },
+    juce::TextButton openStyleButton { "Open style" }, saveStyleButton { "Save style" }, saveStyleAsButton { "Save style as" },
                      assignBars { "Assign bars" }, recordButton { "Record MIDI" }, addBarButton { "+ Bar" };
     std::unique_ptr<juce::FileChooser> styleChooser;
     juce::ToggleButton showTiming;
