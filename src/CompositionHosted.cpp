@@ -69,12 +69,18 @@ Result readState(juce::AudioPluginInstance& processor, juce::MemoryBlock& bytes)
 class InstrumentWindow final : public juce::DocumentWindow
 {
 public:
-    explicit InstrumentWindow(const String& title)
-        : DocumentWindow(title, juce::Colours::darkgrey, closeButton)
+    InstrumentWindow(const String& title, plugins::HostedInstrument::Editor content)
+        : DocumentWindow(title, juce::Colours::darkgrey, closeButton), editor(std::move(content))
     {
         setUsingNativeTitleBar(true);
+        setContentNonOwned(editor.get(), true);
     }
+
+    ~InstrumentWindow() override { clearContentComponent(); }
     void closeButtonPressed() override { setVisible(false); }
+
+private:
+    plugins::HostedInstrument::Editor editor;
 };
 }
 
@@ -265,22 +271,14 @@ Result Composition::showInstrumentEditor()
         return Result::fail("Wait for the instrument to load");
     if (!pluginEditor)
     {
-        if (preview)
-            return Result::fail("Stop preview before opening the instrument editor");
         auto& processor = hosted->processor();
-        std::unique_ptr<juce::AudioProcessorEditor> editor;
         try
         {
-            if (processor.hasEditor())
-                editor.reset(processor.createEditorIfNeeded());
-            if (!editor)
-                editor = std::make_unique<juce::GenericAudioProcessorEditor>(processor);
+            auto window = std::make_unique<InstrumentWindow>(processor.getName(), hosted->createEditor());
+            window->centreWithSize(window->getWidth(), window->getHeight());
+            pluginEditor = std::move(window);
         }
         catch (...) { return Result::fail("Could not create the instrument editor"); }
-        auto window = std::make_unique<InstrumentWindow>(processor.getName());
-        window->setContentOwned(editor.release(), true);
-        window->centreWithSize(window->getWidth(), window->getHeight());
-        pluginEditor = std::move(window);
     }
     pluginEditor->setVisible(true);
     pluginEditor->toFront(true);

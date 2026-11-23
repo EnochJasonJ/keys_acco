@@ -22,6 +22,28 @@ public:
     }
 
     juce::AudioPluginInstance& processor() noexcept { return lease->processor(); }
+    // Editor lifetime belongs to the message thread; opening it leaves the
+    // prepared processor attached and never takes the device callback lock.
+    struct EditorDeleter
+    {
+        void operator()(juce::AudioProcessorEditor* editor) const noexcept
+        {
+            editor->getAudioProcessor()->editorBeingDeleted(editor);
+            delete editor;
+        }
+    };
+    using Editor = std::unique_ptr<juce::AudioProcessorEditor, EditorDeleter>;
+
+    Editor createEditor()
+    {
+        jassert(juce::MessageManager::existsAndIsCurrentThread());
+        auto& instance = processor();
+        if (instance.hasEditor())
+            if (auto* editor = instance.createEditorIfNeeded())
+                return Editor(editor);
+        return Editor(new juce::GenericAudioProcessorEditor(instance));
+    }
+
     bool matches(unsigned rate, unsigned frames) const noexcept { return rate == sampleRate && frames == capacity; }
     unsigned maximumFrames() const noexcept { return capacity; }
 

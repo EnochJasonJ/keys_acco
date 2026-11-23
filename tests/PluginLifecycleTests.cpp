@@ -17,7 +17,11 @@ public:
     Fixture(Counters& stats, bool shouldFail, bool render = false)
         : juce::AudioPluginInstance(BusesProperties().withOutput("Out", juce::AudioChannelSet::mono(), true)),
           calls(stats), fail(shouldFail), renderTest(render) {}
-    ~Fixture() override { ++calls.destroy; }
+    ~Fixture() override
+    {
+        CHECK(getActiveEditor() == nullptr);
+        ++calls.destroy;
+    }
     void fillInPluginDescription(juce::PluginDescription&) const override {}
     const juce::String getName() const override { return "Fixture"; }
     void prepareToPlay(double rate, int frames) override
@@ -36,7 +40,7 @@ public:
             const auto frame = message.samplePosition;
             CHECK(frame >= cursor && frame < audio.getNumSamples());
             audio.clear(cursor, frame - cursor);
-            for (int i = cursor; i < frame; ++i) audio.setSample(0, i, level);
+            for (int i = cursor; i < frame; ++i) audio.setSample(0, i, level * gain.load(std::memory_order_relaxed));
             cursor = frame;
             const auto event = message.getMessage();
             if (event.isNoteOn())
@@ -47,14 +51,24 @@ public:
             }
             if (event.isNoteOff()) { level = 0; ++releases; }
         }
-        for (int i = cursor; i < audio.getNumSamples(); ++i) audio.setSample(0, i, level);
+        for (int i = cursor; i < audio.getNumSamples(); ++i) audio.setSample(0, i, level * gain.load(std::memory_order_relaxed));
     }
     int attacks = 0, releases = 0;
     double getTailLengthSeconds() const override { return 0; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
-    juce::AudioProcessorEditor* createEditor() override { return nullptr; }
-    bool hasEditor() const override { return false; }
+    class Editor final : public juce::AudioProcessorEditor
+    {
+    public:
+        explicit Editor(Fixture& owner) : AudioProcessorEditor(owner), fixture(owner) { setSize(200, 100); }
+        void setGain(float value) { fixture.gain.store(value, std::memory_order_relaxed); }
+
+    private:
+        Fixture& fixture;
+    };
+
+    juce::AudioProcessorEditor* createEditor() override { return new Editor(*this); }
+    bool hasEditor() const override { return true; }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram(int) override {}
@@ -65,6 +79,7 @@ public:
 private:
     Counters& calls;
     bool fail, renderTest;
+    std::atomic<float> gain {1.0f};
     float level = 0;
 };
 }
@@ -143,4 +158,44 @@ int main()
     CHECK(!instrument.render(left, right, 256, block, 1.0f));
     CHECK(left[0] == 0 && left[255] == 0 && tracked->releases == 4);
     CHECK(!instrument.render(left, right, 257, block, 1.0f));
+
+    // Keep rendering a held note across editor creation, parameter updates and
+    // repeated close/reopen cycles. Also start a fresh note with an open editor.
+    Counters editorCalls;
+    auto editorLease = prepareCreatedPlugin(std::make_unique<Fixture>(editorCalls, false, true), {}, 48000, 256);
+    HostedInstrument editable(std::move(editorLease.lease), 48000, 256);
+    auto& processor = editable.processor();
+    block.overflow = false;
+    CHECK(editable.render(left, right, 64, block, 1.0f));
+    const auto fullLevel = left[63];
+    CHECK(fullLevel > 0);
+    block.count = 0;
+    for (int cycle = 0; cycle < 3; ++cycle)
+    {
+        auto editor = editable.createEditor();
+        auto* controls = dynamic_cast<Fixture::Editor*>(editor.get());
+        CHECK(controls && processor.getActiveEditor() == controls);
+        controls->setGain(0.5f);
+        CHECK(editable.render(left, right, 64, block, 1.0f));
+        CHECK(left[0] == fullLevel * 0.5f);
+        editor.reset();
+        CHECK(editable.render(left, right, 64, block, 1.0f));
+        CHECK(left[0] == fullLevel * 0.5f);
+    }
+    editable.flushAfterDetach();
+    auto editor = editable.createEditor();
+    block.count = 2;
+    CHECK(editable.render(left, right, 64, block, 1.0f));
+    CHECK(left[0] == fullLevel * 0.5f);
+    auto* controls = dynamic_cast<Fixture::Editor*>(editor.get());
+    CHECK(controls && processor.getActiveEditor() == controls);
+    controls->setGain(0.25f);
+    block.count = 0;
+    CHECK(editable.render(left, right, 64, block, 1.0f));
+    CHECK(left[0] == fullLevel * 0.25f);
+    editable.flushAfterDetach();
+    editor.reset();
+    CHECK(editable.render(left, right, 64, block, 1.0f));
+    CHECK(left[0] == 0 && editorCalls.prepare == 1 && editorCalls.release == 0);
+
 }
