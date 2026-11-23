@@ -5,6 +5,7 @@
 #include "StyleFile.h"
 #include "TimelineGrid.h"
 #include "PianoRoll.h"
+#include "DeviceRender.h"
 #include <deque>
 #if KEYS_WEB_UI
 #include "WebTransport.h"
@@ -308,7 +309,7 @@ public:
 #endif
         deviceChanges = {};
         input.close();
-        audio.removeAudioCallback(&arranger);
+        audio.removeAudioCallback(&deviceRender);
         audio.closeAudioDevice();
         monitor.setModel(nullptr);
         timelineViewport.onScroll = nullptr;
@@ -316,6 +317,15 @@ public:
         timelineViewport.setViewedComponent(nullptr);
         pianoViewport.setViewedComponent(nullptr);
         setLookAndFeel(nullptr);
+    }
+
+    void requestQuit()
+    {
+#if KEYS_WEB_UI
+        composition.requestQuit(*this, [] { juce::JUCEApplicationBase::quit(); });
+#else
+        juce::JUCEApplicationBase::quit();
+#endif
     }
 
     void paint(juce::Graphics& g) override
@@ -1219,10 +1229,10 @@ private:
     void replaceEngineStyle()
     {
         if (audioReady)
-            audio.removeAudioCallback(&arranger);
+            deviceRender.setArranger(nullptr);
         arranger.replaceTimeline(style);
         if (audioReady)
-            audio.addAudioCallback(&arranger);
+            deviceRender.setArranger(&arranger);
     }
 
     void startRecording()
@@ -1244,10 +1254,10 @@ private:
         recordingRange = barSelection;
         take.emplace(recordingRange, track, live.bpm());
         recordOverflow = false;
-        audio.removeAudioCallback(&arranger);
+        deviceRender.setArranger(nullptr);
         arranger.prepareRecording(recordingRange, track);
         live.recording.store(1, std::memory_order_release);
-        audio.addAudioCallback(&arranger);
+        deviceRender.setArranger(&arranger);
         updateRangeView();
         recordStatus.setText("Count-in", juce::dontSendNotification);
         updateBinding();
@@ -1339,7 +1349,7 @@ private:
     bool ensureAudio()
     {
         if (audioReady)
-            return true;
+            return deviceRender.sampleRate() > 0;
 
         audioError = audio.initialiseWithDefaultDevices(0, 2);
         if (audioError.isNotEmpty() || audio.getCurrentAudioDevice() == nullptr)
@@ -1348,9 +1358,13 @@ private:
                 audioError = "No audio output available";
             return false;
         }
-        audio.addAudioCallback(&arranger);
+        deviceRender.setArranger(&arranger);
+        audio.addAudioCallback(&deviceRender);
         audioReady = true;
-        return true;
+        const bool valid = deviceRender.sampleRate() > 0;
+        if (!valid)
+            audioError = "Unsupported audio device configuration";
+        return valid;
     }
 
     void updatePlayback()
@@ -1771,6 +1785,7 @@ private:
     LiveControls live;
     Arranger arranger { live };
     juce::AudioDeviceManager audio;
+    keys::DeviceRender deviceRender { audio.getAudioCallbackLock(), live };
     bool audioReady = false;
     juce::String audioError;
     MidiInput input { live };
@@ -1825,7 +1840,7 @@ private:
     juce::TextButton webToggle { "React UI" };
     juce::String webFileStatus;
     std::unique_ptr<keys::WebTransport> webTransport;
-    keys::Composition composition { audio, live, [this] { return ensureAudio(); },
+    keys::Composition composition { deviceRender, live, [this] { return ensureAudio(); },
         [this](const char* event, juce::var state)
         {
             if (webTransport != nullptr)
@@ -1875,6 +1890,13 @@ public:
     {
         const auto options = juce::StringArray::fromTokens(arguments, true);
         window = std::make_unique<MainWindow>(!options.contains("--native-ui"));
+    }
+    void systemRequestedQuit() override
+    {
+        if (window)
+            static_cast<MainView*>(window->getContentComponent())->requestQuit();
+        else
+            quit();
     }
     void shutdown() override { window.reset(); }
 

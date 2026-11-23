@@ -71,7 +71,7 @@ std::vector<NoteId> selection(const var& value)
 }
 }
 
-Composition::Composition(juce::AudioDeviceManager& manager, LiveControls& controls,
+Composition::Composition(DeviceRender& manager, LiveControls& controls,
                          std::function<bool()> wake, Publish send)
     : audio(manager), legacy(controls), ensureAudio(std::move(wake)), publish(std::move(send))
 {
@@ -84,7 +84,7 @@ Composition::~Composition()
     alive.reset();
     chooser.reset();
     if (preview)
-        audio.removeAudioCallback(preview.get());
+        audio.setPreview(nullptr);
 }
 
 void Composition::replace(ProjectDocument next, juce::File file)
@@ -108,7 +108,7 @@ void Composition::replace(ProjectDocument next, juce::File file)
             break;
         }
     ++epoch;
-    dirty = false;
+    quitRequest.markClean();
     fileError.clear();
     changed();
 }
@@ -139,14 +139,71 @@ Result Composition::saveTo(const juce::File& file)
     if (result.wasOk())
     {
         path = file;
-        dirty = false;
+        quitRequest.markClean();
         fileError.clear();
         changed();
     }
     return result;
 }
 
-Result Composition::chooseFile(bool saving)
+void Composition::requestQuit(juce::Component& parent, std::function<void()> quit)
+{
+    using Action = ProjectQuit::Action;
+    using Choice = ProjectQuit::Choice;
+    const auto action = quitRequest.request(choosing);
+    if (action == Action::quit)
+    {
+        quit();
+        return;
+    }
+    if (action != Action::confirm)
+        return;
+
+    juce::AlertWindow::showYesNoCancelBox(juce::MessageBoxIconType::WarningIcon,
+        "Save changes to MIDI Project?", "Unsaved changes will be lost if you discard them.",
+        "Save", "Discard", "Cancel", &parent, juce::ModalCallbackFunction::create(
+        [this, life = std::weak_ptr<bool>(alive), parent = juce::Component::SafePointer(&parent),
+         quit = std::move(quit)](int button)
+        {
+            if (life.expired())
+                return;
+            const auto choice = button == 1 ? Choice::save : button == 2 ? Choice::discard : Choice::cancel;
+            const auto next = quitRequest.choose(choice);
+            if (next == Action::quit)
+                quit();
+            if (next != Action::save)
+                return;
+
+            const auto complete = [this, parent, quit](bool success)
+            {
+                if (quitRequest.saved(success) == Action::quit)
+                    quit();
+                else if (fileError.isNotEmpty())
+                    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                        "Could not save MIDI project", fileError, "OK", parent.getComponent());
+            };
+
+            if (path == juce::File{})
+            {
+                const auto result = chooseFile(true, complete);
+                if (result.failed())
+                {
+                    fileError = result.getErrorMessage();
+                    complete(false);
+                }
+                return;
+            }
+            const auto result = saveTo(path);
+            if (result.failed())
+            {
+                fileError = result.getErrorMessage();
+                changed();
+            }
+            complete(result.wasOk());
+        }));
+}
+
+Result Composition::chooseFile(bool saving, FileCompletion completion)
 {
     if (choosing)
         return Result::fail("A project dialog is already open");
@@ -157,21 +214,26 @@ Result Composition::chooseFile(bool saving)
     const auto flags = juce::FileBrowserComponent::canSelectFiles | (saving
         ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
         : juce::FileBrowserComponent::openMode);
-    chooser->launchAsync(flags, [this, saving, life = std::weak_ptr<bool>(alive)](const juce::FileChooser& completed)
+    chooser->launchAsync(flags, [this, saving, completion = std::move(completion),
+                                 life = std::weak_ptr<bool>(alive)](const juce::FileChooser& completed)
     {
         if (life.expired())
             return;
         choosing = false;
+        bool succeeded = false;
         auto resultFile = completed.getResult();
         if (resultFile != juce::File{})
         {
             if (saving && resultFile.getFileExtension().isEmpty())
                 resultFile = resultFile.withFileExtension(".keysproject");
             const auto result = saving ? saveTo(resultFile) : openFrom(resultFile);
-            if (result.failed())
+            succeeded = result.wasOk();
+            if (!succeeded)
                 fileError = result.getErrorMessage();
         }
         changed();
+        if (completion)
+            completion(succeeded);
     });
     changed();
     return Result::ok();
@@ -193,7 +255,7 @@ Result Composition::createTrack(const var& value)
         stop();
         selectedTrack = added.id;
         selectedClip = {};
-        dirty = true;
+        quitRequest.modified();
         changed();
     }
     return added.result;
@@ -237,7 +299,7 @@ Result Composition::createClip(const var& value, bool addLinked)
     stop();
     document = std::move(next);
     selectedClip = instance;
-    dirty = true;
+    quitRequest.modified();
     changed();
     return Result::ok();
 }
@@ -252,12 +314,11 @@ Result Composition::play()
         return Result::fail("Select an editable MIDI clip");
     if (track->instrument != Instrument::bass && track->instrument != Instrument::drums)
         return Result::fail("This preview supports the built-in Bass and Drums instruments");
-    if (!ensureAudio() || !audio.getCurrentAudioDevice())
+    if (!ensureAudio())
         return Result::fail("Audio output is unavailable");
-    const auto deviceRate = audio.getCurrentAudioDevice()->getCurrentSampleRate();
-    if (deviceRate < 8000 || deviceRate > 384000)
-        return Result::fail("Unsupported audio output sample rate");
-    const auto rate = static_cast<unsigned>(std::lround(deviceRate));
+    const auto rate = audio.sampleRate();
+    if (rate == 0)
+        return Result::fail("Audio output is unavailable");
     stop();
     auto candidate = std::make_unique<CompositionPreview>(legacy, selectedTrack, selectedClip,
         rate, static_cast<unsigned>(legacy.bpm()), instance->length, instance->loop);
@@ -265,7 +326,7 @@ Result Composition::play()
     if (!candidate->prepare(document, selectedClip, track->instrument, error))
         return Result::fail(error.isNotEmpty() ? error : "Could not prepare preview");
     preview = std::move(candidate);
-    audio.addAudioCallback(preview.get());
+    audio.setPreview(preview.get());
     if (!preview->playing())
     {
         stop();
@@ -281,7 +342,7 @@ void Composition::stop()
     stopTimer();
     if (!preview)
         return;
-    audio.removeAudioCallback(preview.get());
+    audio.setPreview(nullptr);
     preview.reset();
     lastPosition = 0;
     cachedState = juce::var{};
@@ -348,7 +409,7 @@ var Composition::state() const
     }
     cachedState = object({{"version", 1}, {"epoch", epoch}, {"revision", revision},
         {"title", path == juce::File{} ? String("Untitled") : path.getFileNameWithoutExtension()},
-        {"dirty", dirty}, {"busy", choosing}, {"fileError", fileError}, {"tracks", tracks}, {"clips", clips},
+        {"dirty", quitRequest.hasChanges()}, {"busy", choosing}, {"fileError", fileError}, {"tracks", tracks}, {"clips", clips},
         {"track", num(selectedTrack)}, {"clip", clip}, {"clipboard", clipboard.has_value()},
         {"canUndo", service->canUndo()}, {"canRedo", service->canRedo()}, {"playing", preview && preview->playing()}});
     return cachedState;
@@ -443,7 +504,7 @@ var Composition::edit(const var& value, const String& action)
     {
         if (cut)
             clipboard = std::move(cut);
-        dirty = true;
+        quitRequest.modified();
         changed(true);
     }
     return reply(result.error, result.status == MidiEditStatus::staleRevision || result.status == MidiEditStatus::historyConflict);
@@ -463,13 +524,13 @@ var Composition::request(const var& value)
     }
     if (number(value["epoch"]) != static_cast<unsigned>(epoch))
         return reply("This project changed. Retry in the current project.", true);
-    if (choosing)
-        return reply("Finish the project file dialog first");
+    if (choosing || quitRequest.pending())
+        return reply("Finish the current project dialog first");
 
     auto result = Result::ok();
     if (action == "new" || action == "open")
     {
-        if (dirty && (!value["discard"].isBool() || !static_cast<bool>(value["discard"])))
+        if (quitRequest.hasChanges() && (!value["discard"].isBool() || !static_cast<bool>(value["discard"])))
             return reply("Save or discard this project's changes first");
         if (action == "new")
             newProject();
@@ -503,7 +564,7 @@ var Composition::request(const var& value)
         const auto applied = action == "undo" ? service->undo() : service->redo();
         if (applied.status == MidiEditStatus::applied)
         {
-            dirty = true;
+            quitRequest.modified();
             changed(true);
         }
         return reply(applied.error, applied.status == MidiEditStatus::historyConflict);

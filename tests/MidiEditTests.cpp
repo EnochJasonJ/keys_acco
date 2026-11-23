@@ -1,4 +1,7 @@
 #include "editing/MidiRevisionPlayer.h"
+#include "CompositionPreview.h"
+#include "DeviceRender.h"
+#include "ProjectQuit.h"
 #include "project/MidiEditService.h"
 #include "project/TakeCommitter.h"
 #include "project/ProjectFile.h"
@@ -437,6 +440,191 @@ void boundedHandoff()
     CHECK(block.storage.back().event.kind == engine::EventKind::replaceClip && block.storage.back().event.generation == 0);
 }
 
+void projectQuit()
+{
+    using Quit = keys::ProjectQuit;
+    using Action = Quit::Action;
+    using Choice = Quit::Choice;
+
+    Quit clean;
+    CHECK(clean.request(true) == Action::wait);
+    CHECK(clean.request(false) == Action::quit);
+    CHECK(clean.request(false) == Action::wait);
+
+    Quit dirty;
+    dirty.modified();
+    CHECK(dirty.request(false) == Action::confirm);
+    CHECK(dirty.request(false) == Action::wait);
+    CHECK(dirty.choose(Choice::cancel) == Action::wait && dirty.hasChanges());
+    CHECK(dirty.request(false) == Action::confirm);
+    CHECK(dirty.choose(Choice::discard) == Action::quit);
+
+    Quit saving;
+    saving.modified();
+    CHECK(saving.request(false) == Action::confirm && saving.choose(Choice::save) == Action::save);
+    CHECK(saving.choose(Choice::save) == Action::wait && saving.request(false) == Action::wait);
+    CHECK(saving.saved(false) == Action::wait && saving.hasChanges()); // Failed write
+    CHECK(saving.request(false) == Action::confirm && saving.choose(Choice::save) == Action::save);
+    CHECK(saving.saved(false) == Action::wait && saving.hasChanges()); // Cancelled Save As
+    CHECK(saving.request(false) == Action::confirm && saving.choose(Choice::save) == Action::save);
+    CHECK(saving.saved(true) == Action::wait && saving.hasChanges()); // Still dirty
+    CHECK(saving.request(false) == Action::confirm && saving.choose(Choice::save) == Action::save);
+    saving.markClean();
+    CHECK(saving.saved(true) == Action::quit && !saving.hasChanges());
+
+    auto document = fixture();
+    MidiEditService service(document);
+    Quit edit;
+    const auto record = [&](const MidiEditResult& result)
+    {
+        CHECK(result.status == MidiEditStatus::applied);
+        edit.modified();
+    };
+    record(apply(service, DeleteNotes{{2}}));
+    CHECK(edit.hasChanges());
+    edit.markClean();
+    CHECK(!edit.hasChanges());
+    record(service.undo());
+    CHECK(edit.hasChanges());
+    edit.markClean();
+    record(service.redo());
+    CHECK(edit.hasChanges());
+}
+
+class PreviewTestDevice final : public juce::AudioIODevice
+{
+public:
+    PreviewTestDevice() : AudioIODevice("preview test", "test") {}
+    juce::StringArray getOutputChannelNames() override { return {}; }
+    juce::StringArray getInputChannelNames() override { return {}; }
+    juce::Array<double> getAvailableSampleRates() override { return {44100, 48000}; }
+    juce::Array<int> getAvailableBufferSizes() override { return {64, 512, 2048}; }
+    int getDefaultBufferSize() override { return 512; }
+    juce::String open(const juce::BigInteger&, const juce::BigInteger&, double, int) override { return {}; }
+    void close() override {}
+    bool isOpen() override { return true; }
+    void start(juce::AudioIODeviceCallback*) override {}
+    void stop() override {}
+    bool isPlaying() override { return true; }
+    juce::String getLastError() override { return {}; }
+    int getCurrentBufferSizeSamples() override { return frames; }
+    double getCurrentSampleRate() override { return rate; }
+    int getCurrentBitDepth() override { return 32; }
+    juce::BigInteger getActiveOutputChannels() const override { return {}; }
+    juce::BigInteger getActiveInputChannels() const override { return {}; }
+    int getOutputLatencyInSamples() override { return 0; }
+    int getInputLatencyInSamples() override { return 0; }
+
+    double rate = 48000;
+    int frames = 512;
+};
+
+void desktopRenderLifecycle()
+{
+    juce::CriticalSection callbackLock;
+    LiveControls legacy;
+    keys::DeviceRender router(callbackLock, legacy);
+    PreviewTestDevice device;
+    auto document = projectWith({{{1, 0, 480, 1, 40, 100}}}, 960);
+    keys::CompositionPreview preview(legacy, track, first, 48000, 120, 960, true);
+    juce::String error;
+    CHECK(preview.prepare(document, first, Instrument::bass, error));
+
+    constexpr auto maxFrames = static_cast<int>(engine::maxFrames);
+    std::array<float, maxFrames + 3> left{}, right{}, extra{};
+    float* outputs[] = {left.data(), right.data(), extra.data()};
+    const auto render = [&](int frames, bool expectedAudio)
+    {
+        left.fill(42);
+        right.fill(42);
+        extra.fill(42);
+        const auto before = heapOperations;
+        {
+            const juce::ScopedLock guard(callbackLock); // JUCE holds this around its callback.
+            inCallback = true;
+            router.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 3, frames, {});
+            inCallback = false;
+        }
+        const auto hasAudio = [&](const auto& channel)
+        {
+            return std::any_of(channel.begin(), channel.begin() + frames, [](float value) { return value != 0; });
+        };
+        CHECK(heapOperations == before);
+        CHECK(hasAudio(left) == expectedAudio && hasAudio(right) == expectedAudio && !hasAudio(extra));
+        CHECK(left[frames] == 42 && right[frames] == 42 && extra[frames] == 42);
+    };
+
+    router.setPreview(&preview);
+    CHECK(!preview.playing());
+    render(64, false);
+    router.audioDeviceAboutToStart(&device);
+    CHECK(router.sampleRate() == 48000 && preview.playing());
+    for (const auto frames : {64, maxFrames - 1, maxFrames, maxFrames + 1})
+        render(frames, true);
+
+    // Recording takes precedence and interrupts preview without allowing a resume.
+    legacy.recording.store(1);
+    render(64, false);
+    CHECK(!preview.playing());
+    legacy.recording.store(0);
+    render(64, false);
+
+    for (const auto frames : {64, 512, 2048})
+    {
+        router.audioDeviceStopped();
+        CHECK(router.sampleRate() == 0 && !preview.playing());
+        render(64, false);
+        device.frames = frames;
+        router.audioDeviceAboutToStart(&device);
+        CHECK(preview.playing() && preview.position() == 0);
+        render(64, true);
+    }
+
+    router.audioDeviceStopped();
+    device.rate = 44100;
+    router.audioDeviceAboutToStart(&device);
+    CHECK(router.sampleRate() == 44100 && !preview.playing());
+    render(64, false);
+    router.setPreview(nullptr);
+    router.audioDeviceStopped();
+    device.frames = 0;
+    router.audioDeviceAboutToStart(&device);
+    CHECK(router.sampleRate() == 0);
+    render(64, false);
+
+    device.rate = 48000;
+    device.frames = 512;
+    router.audioDeviceAboutToStart(&device);
+    auto ownedPreview = std::make_unique<keys::CompositionPreview>(legacy, track, first, 48000, 120, 960, true);
+    CHECK(ownedPreview->prepare(document, first, Instrument::bass, error));
+    router.setPreview(ownedPreview.get());
+
+    std::atomic<bool> rendered {false}, detached {false};
+    std::thread audio([&]
+    {
+        {
+            const juce::ScopedLock guard(callbackLock);
+            router.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 3, 64, {});
+        }
+        rendered.store(true, std::memory_order_release);
+        for (int block = 0; block < 128 && !detached.load(std::memory_order_acquire); ++block)
+        {
+            const juce::ScopedLock guard(callbackLock);
+            router.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 3, 64, {});
+        }
+        while (!detached.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        render(64, false);
+    });
+    while (!rendered.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    router.setPreview(nullptr);
+    ownedPreview.reset();
+    detached.store(true, std::memory_order_release);
+    audio.join();
+    router.audioDeviceStopped();
+}
+
 void rapidEdits()
 {
     MidiSource source;
@@ -624,6 +812,8 @@ int main(int argc, char** argv)
     oneShotAndTrim();
     boundedHandoff();
     rapidEdits();
+    projectQuit();
+    desktopRenderLifecycle();
     std::puts("PASS: grouped MIDI edits, quantization, clipboard, stale revisions, undo/redo, linked and independent clips, save/reopen, take conversion");
     std::puts("PASS: sample-offset loop adoption, one-shot retention, note cleanup with chords, bounded rapid handoffs and zero callback heap operations");
 }

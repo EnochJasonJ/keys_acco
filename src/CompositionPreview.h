@@ -58,17 +58,26 @@ public:
 
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override
     {
-        running.store(device != nullptr && std::lround(device->getCurrentSampleRate()) == sampleRate
-                      && player.start(), std::memory_order_release);
+        elapsed = 0;
+        tick.store(0, std::memory_order_relaxed);
+        const bool started = device && std::lround(device->getCurrentSampleRate()) == sampleRate
+            && player.start() && engine.post({engine::EventKind::resume}) == engine::PostResult::accepted;
+        running.store(started, std::memory_order_release);
     }
 
-    void audioDeviceStopped() override { running.store(false, std::memory_order_release); }
+    void audioDeviceStopped() override
+    {
+        running.store(false, std::memory_order_release);
+        player.stop();
+        engine.requestStop();
+        engine.process({nullptr, nullptr, 0}, {});
+    }
 
     void audioDeviceIOCallbackWithContext(const float* const*, int, float* const* outputs,
                                           int channels, int frames, const juce::AudioIODeviceCallbackContext&) override
     {
         if (legacy.isPlaying() || legacy.recording.load(std::memory_order_relaxed) != 0)
-            running.store(false, std::memory_order_release);
+            audioDeviceStopped();
         if (!running.load(std::memory_order_relaxed))
         {
             for (int i = 0; i < channels; ++i)
@@ -80,6 +89,8 @@ public:
         for (int i = 2; i < channels; ++i)
             if (outputs[i])
                 std::fill_n(outputs[i], frames, 0.0f);
+        // The plan owns fixed-capacity bus buffers. Split larger device blocks
+        // without reallocating; the player advances across the same frame sequence.
         for (int at = 0; at < frames;)
         {
             const auto size = std::min(frames - at, static_cast<int>(engine::maxFrames));

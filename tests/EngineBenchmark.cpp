@@ -1,5 +1,5 @@
 #include "engine/AudioEngine.h"
-#include "Arranger.h"
+#include "DeviceRender.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -109,12 +109,15 @@ int runEngineBenchmark(int argc, char** argv)
         return 2;
     const auto active = mode == "active";
     std::array<float, frames> left{}, right{};
-    if (juce::String(argv[2]) == "legacy")
+    const auto target = juce::String(argv[2]);
+    if (target == "legacy" || target == "legacy-routed")
     {
         LiveControls controls;
         Arranger arranger(controls);
         TestDevice device;
-        arranger.audioDeviceAboutToStart(&device);
+        juce::CriticalSection callbackLock;
+        keys::DeviceRender routed(callbackLock, controls);
+        juce::AudioIODeviceCallback* renderer = &arranger;
         // Match the new engine's two-track work: a kick and bass note at
         // every eighth-note boundary, authored at the same pitch and velocity.
         if (active)
@@ -130,15 +133,21 @@ int runEngineBenchmark(int argc, char** argv)
             arranger.replaceTimeline(style);
             controls.command(LiveControls::startStop);
         }
-        float* output[] {left.data(), right.data()};
-        measure("legacy", active, [&](std::size_t)
+        if (target == "legacy-routed")
         {
-            arranger.audioDeviceIOCallbackWithContext(nullptr, 0, output, 2, frames, {});
+            routed.setArranger(&arranger);
+            renderer = &routed;
+        }
+        renderer->audioDeviceAboutToStart(&device);
+        float* output[] {left.data(), right.data()};
+        measure(argv[2], active, [&](std::size_t)
+        {
+            renderer->audioDeviceIOCallbackWithContext(nullptr, 0, output, 2, frames, {});
         }, [] {});
         return 0;
     }
 
-    const auto trackTotal = juce::String(argv[2]).getIntValue();
+    const auto trackTotal = target.getIntValue();
     if (trackTotal != 0 && trackTotal != 2 && trackTotal != 8 && trackTotal != 32)
         return 2;
     ProjectDocument document;

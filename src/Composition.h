@@ -1,6 +1,8 @@
 #pragma once
 
 #include "CompositionPreview.h"
+#include "DeviceRender.h"
+#include "ProjectQuit.h"
 #include "project/MidiEditService.h"
 #include "project/ProjectFile.h"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -15,7 +17,7 @@ class Composition : private juce::Timer
 public:
     using Publish = std::function<void(const char*, juce::var)>;
 
-    Composition(juce::AudioDeviceManager& audio, LiveControls& legacy,
+    Composition(DeviceRender& audio, LiveControls& legacy,
                 std::function<bool()> ensureAudio, Publish publish);
     ~Composition();
 
@@ -23,6 +25,7 @@ public:
     juce::var state() const;
     void tick();
     void stop();
+    void requestQuit(juce::Component& parent, std::function<void()> quit);
     juce::Result openFrom(const juce::File& file);
     juce::Result saveTo(const juce::File& file);
 
@@ -30,7 +33,8 @@ private:
     void timerCallback() override { tick(); }
     void newProject();
     void replace(project::ProjectDocument next, juce::File path);
-    juce::Result chooseFile(bool saving);
+    using FileCompletion = std::function<void(bool)>;
+    juce::Result chooseFile(bool saving, FileCompletion completion = {});
     juce::Result createTrack(const juce::var& value);
     juce::Result createClip(const juce::var& value, bool linked);
     juce::Result play();
@@ -38,7 +42,8 @@ private:
     void changed(bool refreshPreview = false);
     juce::var reply(const juce::String& error = {}, bool conflict = false) const;
 
-    juce::AudioDeviceManager& audio;
+    DeviceRender& audio;
+    ProjectQuit quitRequest;
     LiveControls& legacy;
     std::function<bool()> ensureAudio;
     Publish publish;
@@ -55,6 +60,6 @@ private:
     project::InstanceId selectedClip {};
     int epoch = 0, revision = 0;
     unsigned lastPosition = 0;
-    bool dirty = false, choosing = false;
+    bool choosing = false;
 };
 }

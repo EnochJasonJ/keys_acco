@@ -1,4 +1,4 @@
-#include "Arranger.h"
+#include "DeviceRender.h"
 #include "MidiTake.h"
 #include "StyleFile.h"
 #include "ProjectSchedulerFixture.h"
@@ -331,7 +331,10 @@ void testLegacyTrace(const StyleTimeline& reference, const ProjectDocument& migr
     direct.replaceTimeline(reference);
     throughProject.replaceTimeline(*restored);
     direct.audioDeviceAboutToStart(&device);
-    throughProject.audioDeviceAboutToStart(&device);
+    juce::CriticalSection callbackLock;
+    keys::DeviceRender routed(callbackLock, migratedControls);
+    routed.setArranger(&throughProject);
+    routed.audioDeviceAboutToStart(&device);
 
     std::array<float, 512> expected{}, actual{};
     float* directOutputs[] {expected.data()};
@@ -346,7 +349,7 @@ void testLegacyTrace(const StyleTimeline& reference, const ProjectDocument& migr
             std::uint64_t hostTimeNs = 1'000'000'000 + rendered * 1'000'000'000 / 48000;
             const juce::AudioIODeviceCallbackContext context{&hostTimeNs};
             direct.audioDeviceIOCallbackWithContext(nullptr, 0, directOutputs, 1, frames, context);
-            throughProject.audioDeviceIOCallbackWithContext(nullptr, 0, migratedOutputs, 1, frames, context);
+            routed.audioDeviceIOCallbackWithContext(nullptr, 0, migratedOutputs, 1, frames, context);
             CHECK(std::equal(expected.begin(), expected.begin() + frames, actual.begin()));
             CHECK(direct.activeSection() == throughProject.activeSection());
             CHECK(direct.timelineTick() == throughProject.timelineTick());
@@ -407,9 +410,11 @@ void testLegacyTrace(const StyleTimeline& reference, const ProjectDocument& migr
     CHECK(direct.activeSection() == -1 && render(128) == 0);
 
     direct.prepareRecording({0, 0}, bassTrack);
+    routed.setArranger(nullptr);
     throughProject.prepareRecording({0, 0}, bassTrack);
     directControls.recording.store(1);
     migratedControls.recording.store(1);
+    routed.setArranger(&throughProject);
     CHECK(render(30000) > 0);
     CHECK(direct.recordingEpoch() == 0 && throughProject.recordingEpoch() == 0 && direct.timelineBar() == -1);
     render(barFrames - 30000 + 1);
