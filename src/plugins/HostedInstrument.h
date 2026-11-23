@@ -82,14 +82,14 @@ public:
         releaseNotes(0);
         // A detached one-frame flush delivers cleanup even when the device stopped.
         // Reset outside the device callback discards tails and vendor voice state.
-        if (!failed)
+        if (!playbackFailed())
             process(1);
         try { processor().reset(); }
-        catch (...) { failed = true; }
+        catch (...) { failed.store(true, std::memory_order_relaxed); }
         generation = 0;
     }
 
-    bool playbackFailed() const noexcept { return failed; }
+    bool playbackFailed() const noexcept { return failed.load(std::memory_order_relaxed); }
     bool layoutMatches() noexcept
     {
         return processor().getTotalNumInputChannels() == 0 && processor().getTotalNumOutputChannels() == channels;
@@ -120,14 +120,14 @@ private:
 
     bool process(int frames) noexcept
     {
-        if (failed)
+        if (playbackFailed())
             return false;
         scratch.clear(0, frames);
         // The pinned JUCE AudioBuffer uses inline pointer storage for mono/stereo views.
         juce::AudioBuffer<float> view(scratch.getArrayOfWritePointers(), channels, frames);
         try { processor().processBlock(view, midi); }
-        catch (...) { failed = true; }
-        return !failed;
+        catch (...) { failed.store(true, std::memory_order_relaxed); }
+        return !playbackFailed();
     }
 
     std::unique_ptr<PreparedPlugin> lease;
@@ -138,6 +138,7 @@ private:
     std::array<std::array<std::uint32_t, 128>, 16> held {};
     std::uint64_t heldCount = 0;
     std::uint64_t generation = 0;
-    bool failed = false;
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    std::atomic<bool> failed {false};
 };
 }

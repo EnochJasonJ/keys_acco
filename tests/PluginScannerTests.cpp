@@ -108,7 +108,23 @@ int main(int argc, char** argv)
     PluginRegistry reopened(self, file.getFile());
     CHECK(reopened.status()["items"].getArray()->size() == 1);
     CHECK(!static_cast<bool>(reopened.status()["running"]));
+    CHECK(reopened.descriptionFor("VST3", "fixture-id") == "<PLUGIN/>");
+    CHECK(reopened.descriptionFor("AU", "fixture-id").isEmpty());
+    CHECK(reopened.descriptionFor("VST3", "unknown").isEmpty());
     CHECK(reopened.status()["failures"].getArray()->size() == 1);
     CHECK(reopened.startScan());
     CHECK(waitForScan(reopened)["items"].getArray()->size() == 1);
+
+    // Simulate a restart with a damaged, unrelated entry in an otherwise readable cache.
+    juce::Array<juce::var> mixed{object({{"format", "VST3"}}), metadata("/fixture.vst3")};
+    CHECK(file.getFile().replaceWithText(juce::JSON::toString(envelope(true, mixed), true)));
+    PluginRegistry recovered({}, file.getFile());
+    CHECK(recovered.status()["cacheError"].toString().isNotEmpty());
+    CHECK(recovered.descriptionFor("VST3", "fixture-id") == "<PLUGIN/>");
+    CHECK(!static_cast<bool>(recovered.status()["running"]));
+
+    CHECK(file.getFile().replaceWithText(R"({"version":)"));
+    PluginRegistry corrupt({}, file.getFile());
+    CHECK(corrupt.status()["cacheError"].toString().isNotEmpty());
+    CHECK(corrupt.descriptionFor("VST3", "fixture-id").isEmpty());
 }

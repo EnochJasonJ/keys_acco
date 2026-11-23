@@ -7,7 +7,8 @@ export type CompositionState = {
   version: 1; epoch: number; revision: number; title: string; dirty: boolean; busy: boolean; fileError: string;
   tracks: { id: number; name: string; instrument: string }[];
   clips: { id: number; placement: number; start: number; name: string; linked: boolean }[];
-  hostedInstrument?: { loading: boolean; ready: boolean; error: string; name: string; vendor: string;
+  hostedInstrument?: { loading: boolean; ready: boolean;
+    status?: 'restoring' | 'loading' | 'missing' | 'failed' | 'ready' | 'bypassed' | 'pending' | 'none'; error: string; name: string; vendor: string;
     format: string; bypass: boolean; fallback: string };
   track: number; clip: MidiClip | null; clipboard: boolean; canUndo: boolean; canRedo: boolean; playing: boolean;
 };

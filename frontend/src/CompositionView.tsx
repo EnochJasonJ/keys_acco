@@ -229,9 +229,11 @@ export function CompositionView({ close }: { close: () => void }) {
         </div>
         {hosted && !!state?.track && <div className="comp-clip-links">
           <button disabled={disabled || playing || hosted.loading} onClick={() => setPickingInstrument(true)}>Instrument</button>
-          {hosted.loading && <span role="status">Loading instrument…</span>}
-          {hosted.name && <span>{hosted.name} · {hosted.format}</span>}
-          {hosted.error && <span role="alert">{hosted.error}</span>}
+          {hosted.loading && <span role="status">{hosted.status === 'restoring' ? 'Restoring instrument…' : 'Loading instrument…'}</span>}
+          {hosted.name && <span>{hosted.name} · {hosted.format}{hosted.status === 'ready' && !hosted.bypass ? ' · Ready' : ''}</span>}
+          {hosted.error && <span role="alert">
+            {hosted.status === 'failed' ? 'Instrument failed to load. ' : ''}{hosted.error}
+          </span>}
           {hosted.ready && <button disabled={disabled || hosted.loading}
             onClick={() => void send({ action: 'instrumentEditor' })}>Open editor</button>}
           {hosted.name && !hosted.loading && <button disabled={disabled || playing}

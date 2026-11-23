@@ -31,9 +31,14 @@ PluginRegistry::PluginRegistry(juce::File helper, juce::File file)
         if (const auto parsed = parseReply(cache.loadFileAsString()))
         {
             const auto& items = *(*parsed)["items"].getArray();
-            if (static_cast<bool>((*parsed)["ok"]) && std::all_of(items.begin(), items.end(), validMetadata))
+            if (static_cast<bool>((*parsed)["ok"]))
             {
-                plugins = items;
+                std::set<std::pair<juce::String, juce::String>> identities;
+                for (const auto& item : items)
+                    if (validMetadata(item) && identities.emplace(item["format"].toString(), item["id"].toString()).second)
+                        plugins.add(item);
+                if (plugins.size() != items.size())
+                    cacheError = "Some invalid or duplicate catalogue entries were skipped.";
                 displayItems = browserItems(plugins);
                 if (const auto* cachedFailures = (*parsed)["failures"].getArray())
                     if (cachedFailures->size() <= maxItems + 2 && std::all_of(cachedFailures->begin(), cachedFailures->end(), validFailure))

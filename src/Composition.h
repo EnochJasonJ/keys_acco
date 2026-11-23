@@ -62,6 +62,7 @@ private:
     project::TrackId hostedTrack {};
     std::uint64_t loadGeneration = 0;
     bool instrumentLoading = false, previewUsesHosted = false;
+    bool instrumentMissing = false, instrumentRestoring = false;
     juce::String instrumentError;
 #endif
 

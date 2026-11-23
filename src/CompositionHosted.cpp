@@ -82,7 +82,7 @@ void Composition::retireInstrument()
 {
     jassert(!previewUsesHosted);
     ++loadGeneration;
-    instrumentLoading = false;
+    instrumentLoading = instrumentMissing = instrumentRestoring = false;
     instrumentError.clear();
     pluginEditor.reset();
     hosted.reset();
@@ -136,10 +136,16 @@ Result Composition::loadInstrument(const String& format, const String& identifie
                     || track->instrumentSlot->identifier != identifier))
         return Result::fail("The instrument slot changed");
 
+    instrumentMissing = false;
     juce::PluginDescription description;
     const auto xml = juce::parseXML(pluginLookup(format, identifier));
-    if (!xml || !description.loadFromXml(*xml) || !description.isInstrument)
+    if (!xml || !description.loadFromXml(*xml) || !description.isInstrument
+        || description.pluginFormatName != (format == "AU" ? "AudioUnit" : "VST3")
+        || plugins::stableIdentifier(description) != identifier)
+    {
+        instrumentMissing = restore;
         return Result::fail("Instrument missing or unavailable. Built-in preview is available.");
+    }
 
     juce::MemoryBlock savedState;
     if (restore)
@@ -156,6 +162,7 @@ Result Composition::loadInstrument(const String& format, const String& identifie
     const auto target = selectedTrack;
     const auto generation = ++loadGeneration;
     instrumentLoading = true;
+    instrumentRestoring = restore;
     instrumentError.clear();
     changed();
     plugins::loadPlugin({{format, identifier}, description, static_cast<double>(config.rate),
@@ -165,7 +172,7 @@ Result Composition::loadInstrument(const String& format, const String& identifie
         {
             if (lifetime.expired() || loadGeneration != generation || selectedTrack != target)
                 return;
-            instrumentLoading = false;
+            instrumentLoading = instrumentRestoring = false;
             const auto fail = [&](const String& error)
             {
                 instrumentError = error;
@@ -173,6 +180,7 @@ Result Composition::loadInstrument(const String& format, const String& identifie
             };
             if (!result.lease)
             {
+                instrumentMissing = restore && result.status == plugins::PluginLoadStatus::missing;
                 fail(result.error.isNotEmpty() ? result.error : "Could not load instrument");
                 return;
             }
@@ -286,7 +294,11 @@ var Composition::instrumentState() const
     const auto* track = findById(document.tracks, selectedTrack);
     const auto* slot = track && track->instrumentSlot ? &*track->instrumentSlot : nullptr;
     fields->setProperty("loading", instrumentLoading);
-    fields->setProperty("ready", hosted && hostedTrack == selectedTrack);
+    const bool ready = hosted && hostedTrack == selectedTrack && !hosted->playbackFailed();
+    fields->setProperty("ready", ready);
+    fields->setProperty("status", instrumentLoading ? (instrumentRestoring ? "restoring" : "loading")
+        : instrumentMissing ? "missing" : instrumentError.isNotEmpty() ? "failed"
+        : ready ? "ready" : slot && slot->bypass ? "bypassed" : slot ? "pending" : "none");
     fields->setProperty("error", instrumentError);
     fields->setProperty("name", slot ? (slot->name.isNotEmpty() ? slot->name : slot->identifier) : String{});
     fields->setProperty("vendor", slot ? slot->vendor : String{});
