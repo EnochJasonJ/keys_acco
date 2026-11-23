@@ -397,15 +397,18 @@ void AudioEngine::render(AudioBlock block, std::uint32_t first, std::uint32_t en
     {
         auto& path = active->tracks[index];
         auto& runtime = tracks[trackSlots[index]];
+        const auto* source = !block.hosted.empty() && !block.hosted[index].left.empty() ? &block.hosted[index] : nullptr;
         const bool monitorAudio = path.monitor && path.inputChannels > 0;
         const bool hasInstrument = runtime.held != 0 && (path.instrument == Instrument::bass || path.instrument == Instrument::drums);
-        if (!path.audible || (!monitorAudio && !hasInstrument && path.delay.samples.empty() && runtime.gain.remaining == 0))
+        if (!path.audible || (!source && !monitorAudio && !hasInstrument && path.delay.samples.empty() && runtime.gain.remaining == 0))
             continue;
         auto& buffer = active->buses[path.bus].buffer;
         for (auto frame = first; frame < end; ++frame)
         {
             Stereo signal;
-            if (monitorAudio)
+            if (source)
+                signal = {source->left[frame], source->right.empty() ? source->left[frame] : source->right[frame]};
+            else if (monitorAudio)
             {
                 signal.left = inputAt(path.inputChannel, frame);
                 signal.right = path.inputChannels == 1 ? signal.left : inputAt(path.inputChannel + 1, frame);
@@ -466,6 +469,25 @@ ProcessResult AudioEngine::process(AudioBlock block, std::span<const TimedEvent>
     {
         stopNow();
         return ProcessResult::invalidBlock;
+    }
+    if (!block.hosted.empty())
+    {
+        bool valid = active && block.hosted.size() == active->tracks.size();
+        for (std::size_t i = 0; valid && i < block.hosted.size(); ++i)
+        {
+            const auto& source = block.hosted[i];
+            if (source.left.empty() && source.right.empty() && source.track == project::TrackId{})
+                continue;
+            const auto& path = active->tracks[i];
+            valid = source.track == path.id && source.left.size() == block.frames && block.frames != 0
+                && ((path.hostedChannels == 1 && source.right.empty())
+                    || (path.hostedChannels == 2 && source.right.size() == block.frames));
+        }
+        if (!valid)
+        {
+            stopNow();
+            return ProcessResult::invalidBlock;
+        }
     }
     bool invalid = events.size() > timedCapacity;
     std::uint32_t previous = 0;

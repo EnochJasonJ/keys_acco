@@ -203,5 +203,13 @@ if(KEYS_PLUGIN_HOSTING AND APPLE)
         target_link_libraries(KeysPluginLifecycleTests PRIVATE juce::juce_audio_processors "${KEYS_CORE_AUDIO_KIT}"
             juce::juce_recommended_config_flags)
         add_test(NAME KeysPluginLifecycleTests COMMAND KeysPluginLifecycleTests)
+        add_executable(KeysProjectPlaybackTests tests/ProjectPlaybackTests.cpp src/ProjectPlayback.cpp
+            src/plugins/PluginLifecycle.cpp src/editing/ProjectTimeline.cpp src/editing/MidiRevisionPlayer.cpp
+            src/engine/AudioEngine.cpp src/engine/RenderPlan.cpp src/project/ProjectDocument.cpp)
+        target_include_directories(KeysProjectPlaybackTests PRIVATE src)
+        target_compile_definitions(KeysProjectPlaybackTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+        target_link_libraries(KeysProjectPlaybackTests PRIVATE juce::juce_audio_processors juce::juce_audio_devices
+            "${KEYS_CORE_AUDIO_KIT}" juce::juce_recommended_config_flags)
+        add_test(NAME KeysProjectPlaybackTests COMMAND KeysProjectPlaybackTests)
     endif()
 endif()

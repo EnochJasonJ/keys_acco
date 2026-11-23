@@ -18,6 +18,13 @@ struct PortBinding
 struct TrackDelay { project::TrackId track; std::uint32_t samples; };
 struct BusDelay { project::BusId bus; std::uint32_t samples; };
 
+struct HostedSourceLayout
+{
+    project::TrackId track;
+    unsigned channels;
+    float trim = 1.0f;
+};
+
 struct PrepareOptions
 {
     std::uint32_t sampleRate = 48000;
@@ -26,6 +33,7 @@ struct PrepareOptions
     std::span<const PortBinding> midiPorts {};
     std::span<const TrackDelay> testTrackLatency {};
     std::span<const BusDelay> testBusLatency {};
+    std::span<const HostedSourceLayout> hostedSources {};
 };
 
 struct Stereo { float left = 0, right = 0; };
@@ -52,6 +60,8 @@ class RenderPlan
 public:
     static PlanPreparation prepare(const project::ProjectDocument& document, const PrepareOptions& options = {});
     const LatencyPlan& latency() const noexcept { return latencyPlan; }
+    std::optional<std::size_t> trackIndex(project::TrackId id) const noexcept;
+    bool trackAudible(std::size_t index) const noexcept { return index < tracks.size() && tracks[index].audible; }
     std::span<const project::TrackId> trackIds() const noexcept { return std::span(ids).first(tracks.size()); }
 
 private:
@@ -84,6 +94,7 @@ private:
         int midiChannel, inputChannel, inputChannels;
         std::size_t bus;
         bool monitor, audible;
+        unsigned hostedChannels;
         Stereo gain;
         Delay delay;
     };
@@ -99,7 +110,6 @@ private:
         std::vector<Stereo> buffer;
     };
 
-    std::optional<std::size_t> trackIndex(project::TrackId id) const noexcept;
     std::uint32_t sampleRate = 0;
     std::uint32_t capacity = 0;
     std::uint32_t rampFrames = 0;

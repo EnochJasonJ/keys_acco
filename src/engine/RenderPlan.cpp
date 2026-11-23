@@ -75,6 +75,20 @@ PlanPreparation RenderPlan::prepare(const project::ProjectDocument& document, co
     if (!validDelays(document.tracks, options.testTrackLatency) || !validDelays(document.buses, options.testBusLatency))
         return {{}, "Invalid test latency declaration"};
 
+    if (options.hostedSources.size() > document.tracks.size())
+        return {{}, "Too many hosted source layouts"};
+    for (std::size_t i = 0; i < options.hostedSources.size(); ++i)
+    {
+        const auto& source = options.hostedSources[i];
+        const auto* track = findById(document.tracks, source.track);
+        if (!track || track->kind != TrackKind::midi || track->instrument != Instrument::plugin
+            || (source.channels != 1 && source.channels != 2) || !std::isfinite(source.trim)
+            || source.trim < 0 || source.trim > 1
+            || std::any_of(options.hostedSources.begin(), options.hostedSources.begin() + i,
+                [&](const auto& previous) { return previous.track == source.track; }))
+            return {{}, "Invalid or duplicate hosted source layout"};
+    }
+
     for (std::size_t i = 0; i < options.midiPorts.size(); ++i)
     {
         const auto& binding = options.midiPorts[i];
@@ -158,12 +172,20 @@ PlanPreparation RenderPlan::prepare(const project::ProjectDocument& document, co
         const auto monitor = track->monitoring == MonitorMode::on || (track->monitoring == MonitorMode::armed && track->armed);
         const auto index = plan->tracks.size();
         plan->ids[index] = track->id;
-        // Hosted instrument slots are retained in the project and render silence in Stage 3.
+        const auto hosted = std::find_if(options.hostedSources.begin(), options.hostedSources.end(),
+            [&](const auto& source) { return source.track == track->id; });
+        const auto channels = hosted != options.hostedSources.end() ? hosted->channels : 0;
+        auto gain = mixGain(track->mixer, channels != 0 ? channels == 1
+            : track->kind == TrackKind::midi || track->audioChannels == 1);
+        if (channels != 0)
+        {
+            gain.left *= hosted->trim;
+            gain.right *= hosted->trim;
+        }
         plan->tracks.push_back({track->id, track->instrument, track->chord, in, out, track->midiChannel,
                                track->kind == TrackKind::audio ? track->audioInput - 1 : -1,
                                track->kind == TrackKind::audio ? track->audioChannels : 0,
-                               busIndex(track->output), monitor, !muted && (!anySolo || soloed),
-                               mixGain(track->mixer, track->kind == TrackKind::midi || track->audioChannels == 1), {}});
+                               busIndex(track->output), monitor, !muted && (!anySolo || soloed), channels, gain, {}});
         for (const auto delay : options.testTrackLatency)
             if (delay.track == track->id)
                 plan->latencyPlan.tracks[index].intrinsic = delay.samples;

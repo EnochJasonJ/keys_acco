@@ -41,12 +41,21 @@ struct MeterFrame
     std::array<BusMeter, maxBuses> bus {};
 };
 
+struct HostedSourceBlock
+{
+    project::TrackId track {};
+    std::span<const float> left, right; // Empty right denotes mono.
+};
+
 struct AudioBlock
 {
     float* left;
     float* right;
     std::uint32_t frames;
     std::span<const float* const> inputs {};
+    // Optional full dense array in the active plan's order. Blank entries are silent.
+    // Nonempty channel views start at frame zero and cover exactly this block.
+    std::span<const HostedSourceBlock> hosted {};
 };
 
 enum class PostResult { accepted, queueFull };

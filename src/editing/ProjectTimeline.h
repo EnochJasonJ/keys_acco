@@ -31,6 +31,16 @@ public:
     bool clearLoop() noexcept;
     RenderResult render(unsigned frames, std::span<TrackBlock> output) noexcept;
 
+    struct Chunk
+    {
+        std::uint64_t projectSample;
+        unsigned frames;
+        bool playing;
+    };
+    // Keeps each processing chunk on one side of a transport discontinuity.
+    Chunk nextChunk(unsigned maximumFrames) const noexcept;
+    project::TrackId trackId(std::size_t index) const noexcept { return tracks[index].id; }
+
     std::size_t trackCount() const noexcept { return tracks.size(); }
     std::uint32_t endTick() const noexcept { return length; }
     std::uint64_t samplePosition() const noexcept { return sample; } // Unwrapped within a run.

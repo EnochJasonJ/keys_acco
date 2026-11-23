@@ -183,6 +183,23 @@ void ProjectTimeline::releaseAll(std::span<TrackBlock> output, unsigned offset) 
     }
 }
 
+ProjectTimeline::Chunk ProjectTimeline::nextChunk(unsigned maximumFrames) const noexcept
+{
+    const auto end = loopEnd != 0 ? loopEnd : length;
+    auto bias = tickBias;
+    auto seam = sampleAtTick(bias + end);
+    if (running && sample == seam && loopEnd != 0 && bias + loopEnd - loopBegin + end <= maxRunTicks)
+    {
+        bias += loopEnd - loopBegin;
+        seam = sampleAtTick(bias + end);
+    }
+    const auto position = bias == 0 ? sample
+        : sample - sampleAtTick(bias + loopBegin) + sampleAtTick(loopBegin);
+    if (!running || sample == seam)
+        return {position, maximumFrames, false};
+    return {position, static_cast<unsigned>(std::min<std::uint64_t>(maximumFrames, seam - sample)), true};
+}
+
 ProjectTimeline::RenderResult ProjectTimeline::render(unsigned frames, std::span<TrackBlock> output) noexcept
 {
     if (frames == 0 || frames > engine::maxFrames || output.size() != tracks.size())

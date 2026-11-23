@@ -45,12 +45,35 @@ public:
     }
 
     bool matches(unsigned rate, unsigned frames) const noexcept { return rate == sampleRate && frames == capacity; }
+    unsigned outputChannels() const noexcept { return static_cast<unsigned>(channels); }
+    engine::HostedSourceBlock sourceBlock(project::TrackId track, unsigned frames) const noexcept
+    {
+        if (frames == 0 || frames > capacity)
+            return {};
+        return {track, {scratch.getReadPointer(0), frames},
+                channels == 2 ? std::span<const float>(scratch.getReadPointer(1), frames) : std::span<const float>{}};
+    }
     unsigned maximumFrames() const noexcept { return capacity; }
 
     bool render(float* left, float* right, int frames, const editing::MidiBlock& block, float gain) noexcept
     {
+        if (!renderSource(frames, block))
+            return false;
+        for (int i = 0; i < frames; ++i)
+        {
+            if (left) left[i] = scratch.getSample(0, i) * gain;
+            if (right) right[i] = scratch.getSample(channels - 1, i) * gain;
+        }
+        return !block.overflow;
+    }
+
+    bool renderSource(int frames, const editing::MidiBlock& block, std::uint64_t initialGeneration = 0) noexcept
+    {
         if (frames <= 0 || static_cast<unsigned>(frames) > capacity)
             return false;
+        // A project route may skip the silent chunks before its first attack.
+        if (initialGeneration != 0 && heldCount == 0)
+            generation = initialGeneration;
         midi.clear();
         if (block.overflow)
         {
@@ -88,14 +111,7 @@ public:
             }
         }
 
-        if (!process(frames))
-            return false;
-        for (int i = 0; i < frames; ++i)
-        {
-            if (left) left[i] = scratch.getSample(0, i) * gain;
-            if (right) right[i] = scratch.getSample(channels - 1, i) * gain;
-        }
-        return !block.overflow;
+        return process(frames);
     }
 
     void flushAfterDetach() noexcept
