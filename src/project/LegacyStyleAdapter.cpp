@@ -41,7 +41,7 @@ std::optional<BarRange> slotRange(const ProjectDocument& project, const Scene& s
 std::optional<ProjectDocument> LegacyStyleAdapter::decode(const juce::var& legacyStyle)
 {
     auto style = decodeStyle(legacyStyle);
-    if (!style)
+    if (!style || style->parts.enhanced())
         return {};
 
     ProjectDocument project;

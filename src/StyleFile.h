@@ -1,11 +1,14 @@
 #pragma once
 
-#include "StyleTimeline.h"
+#include "StylePartsFile.h"
+#include <filesystem>
+#include <functional>
+#include <span>
 #include <juce_core/juce_core.h>
 #include <algorithm>
 #include <optional>
 
-inline juce::var encodeStyle(const StyleTimeline& style)
+inline juce::var encodeLegacyStyle(const StyleTimeline& style)
 {
     juce::Array<juce::var> bars;
     for (const auto& bar : style.bars)
@@ -42,14 +45,25 @@ inline juce::var encodeStyle(const StyleTimeline& style)
     return result;
 }
 
+inline juce::var encodeStyle(const StyleTimeline& style)
+{
+    auto result = encodeLegacyStyle(style);
+    if (style.parts.enhanced())
+    {
+        result.getDynamicObject()->setProperty("version", 3);
+        result.getDynamicObject()->setProperty("parts", keys::style::encodeParts(style.parts));
+    }
+    return result;
+}
+
 inline std::optional<StyleTimeline> decodeStyle(const juce::var& json)
 {
     const auto version = json.getProperty("version", {});
     const auto barValue = json.getProperty("bars", {});
     const auto* values = barValue.getArray();
     const int schema = static_cast<int>(version);
-    if (!version.isInt() || (schema != 1 && schema != 2) || values == nullptr
-        || values->isEmpty() || values->size() > StyleTimeline::maxBars)
+    if (!version.isInt() || (schema < 1 || schema > 3) || values == nullptr
+        || values->isEmpty() || values->size() > StyleTimeline::maxBars || (schema < 3 && json.hasProperty("parts")))
         return {};
 
     StyleTimeline style;
@@ -85,7 +99,7 @@ inline std::optional<StyleTimeline> decodeStyle(const juce::var& json)
             return {};
         style.assignments[i] = { first - 1, last - 1 };
     }
-    if (schema == 2)
+    if (schema >= 2)
     {
         const auto noteValue = json.getProperty("notes", {});
         const auto* notes = noteValue.getArray();
@@ -108,5 +122,117 @@ inline std::optional<StyleTimeline> decodeStyle(const juce::var& json)
             style.notes.push_back(note);
         }
     }
+    if (schema == 3)
+    {
+        auto parts = keys::style::decodeParts(json["parts"]);
+        if (!parts)
+            return {};
+        style.parts = std::move(*parts);
+    }
     return style;
+}
+
+
+namespace keys::style
+{
+inline std::optional<StyleTimeline> loadStyle(const juce::File& file)
+{
+    juce::FileInputStream stream(file);
+    const auto size = stream.getTotalLength();
+    if (!stream.openedOk() || size <= 0 || size > static_cast<juce::int64>(maxStyleBytes))
+        return {};
+    juce::MemoryBlock bytes;
+    if (stream.readIntoMemoryBlock(bytes, static_cast<juce::int64>(maxStyleBytes + 1)) != static_cast<std::size_t>(size)
+        || stream.getStatus().failed())
+        return {};
+    // Bound nesting before passing external data to JUCE's recursive parser.
+    int depth = 0;
+    bool quoted = false, escaped = false, complete = false;
+    for (const auto c : std::span(static_cast<const char*>(bytes.getData()), bytes.getSize()))
+    {
+        if (complete && c != ' ' && c != '\r' && c != '\n' && c != '\t')
+            return {};
+        if (c == 0)
+            return {};
+        if (quoted)
+        {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') quoted = false;
+        }
+        else if (c == '"') quoted = true;
+        else if ((c == '[' || c == '{') && ++depth > 16) return {};
+        else if (c == ']' || c == '}')
+        {
+            if (--depth < 0)
+                return {};
+            complete = depth == 0;
+        }
+    }
+    if (!complete || depth != 0 || quoted)
+        return {};
+    juce::var value;
+    if (juce::JSON::parse(juce::String::fromUTF8(static_cast<const char*>(bytes.getData()), static_cast<int>(size)), value).failed()
+        || (size > static_cast<juce::int64>(maxLegacyStyleBytes) && int(value["version"]) != 3))
+        return {};
+    return decodeStyle(value);
+}
+
+// Any future processor capture modifies only the candidate, before writing.
+inline juce::Result saveStyle(const juce::File& file, const StyleTimeline& style,
+                             const std::function<juce::Result(StyleTimeline&)>& capture = {})
+{
+    using juce::Result;
+    if (!file.hasFileExtension("keysstyle") || !file.getParentDirectory().isDirectory() || file.isDirectory())
+        return Result::fail("Use a .keysstyle file in an existing directory");
+    auto candidate = style;
+    if (capture)
+    {
+        try
+        {
+            const auto result = capture(candidate);
+            if (result.failed())
+                return result;
+        }
+        catch (...)
+        {
+            return Result::fail("Could not capture arranger part state");
+        }
+    }
+    if (const auto valid = validateParts(candidate.parts); valid.failed())
+        return valid;
+    auto legacy = encodeLegacyStyle(candidate);
+    if (!decodeStyle(legacy))
+        return Result::fail("Invalid legacy bars, section ranges or notes");
+    if (candidate.parts.enhanced())
+    {
+        legacy.getDynamicObject()->setProperty("version", 3);
+        legacy.getDynamicObject()->setProperty("parts", encodeParts(candidate.parts));
+    }
+    const auto encoded = juce::JSON::toString(legacy, true);
+    const auto limit = candidate.parts.enhanced() ? maxStyleBytes : maxLegacyStyleBytes;
+    if (encoded.getNumBytesAsUTF8() > limit)
+        return Result::fail("Style exceeds the encoded size limit");
+
+    const juce::TemporaryFile temporary(file);
+    {
+        juce::FileOutputStream out(temporary.getFile());
+        if (!out.openedOk())
+            return out.getStatus();
+        if (!out.write(encoded.toRawUTF8(), encoded.getNumBytesAsUTF8()))
+            return Result::fail("Could not write temporary style");
+        out.flush();
+        if (out.getStatus().failed())
+            return out.getStatus();
+    }
+    std::error_code error;
+    const auto utf8Path = [](const juce::File& target)
+    {
+        const auto& path = target.getFullPathName();
+        const auto* bytes = path.toRawUTF8();
+        return std::filesystem::path(std::u8string(bytes, bytes + path.getNumBytesAsUTF8()));
+    };
+    std::filesystem::rename(utf8Path(temporary.getFile()), utf8Path(file), error);
+    return error ? Result::fail("Could not replace style: " + juce::String(error.message())) : Result::ok();
+}
 }

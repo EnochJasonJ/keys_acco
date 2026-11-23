@@ -1,5 +1,6 @@
 #pragma once
 
+#include "StyleParts.h"
 #include <array>
 #include <vector>
 
@@ -45,6 +46,7 @@ struct StyleTimeline
     std::vector<StyleBar> bars;
     std::array<BarRange, sectionCount> assignments;
     std::vector<StyleNote> notes;
+    StyleParts<sectionCount, trackCount> parts {};
 
     static StyleTimeline starter()
     {

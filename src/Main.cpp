@@ -1362,19 +1362,16 @@ private:
                 showStyleError(styleSaveError);
                 return false;
             }
-            const auto json = juce::JSON::toString(encodeStyle(style));
-            if (json.getNumBytesAsUTF8() > 2 * 1024 * 1024 || !file.replaceWithText(json))
+            if (const auto saved = keys::style::saveStyle(file, style); saved.failed())
             {
-                styleSaveError = "Could not save style";
+                styleSaveError = saved.getErrorMessage();
                 showStyleError(styleSaveError);
                 return false;
             }
         }
         else
         {
-            juce::var json;
-            auto parsed = file.getSize() > 0 && file.getSize() <= 2 * 1024 * 1024
-                && juce::JSON::parse(file.loadFileAsString(), json).wasOk() ? decodeStyle(json) : std::nullopt;
+            auto parsed = keys::style::loadStyle(file);
             if (!parsed)
             {
                 showStyleError("Invalid style file");
@@ -1398,6 +1395,8 @@ private:
         if (webTransport != nullptr)
             webTransport->publishEditor(webEditorState());
 #endif
+        if (!saving && style.parts.enhanced())
+            showStyleError("Enhanced arranger parts are preserved. This build plays the legacy Drums and Bass lanes.");
         return true;
     }
 

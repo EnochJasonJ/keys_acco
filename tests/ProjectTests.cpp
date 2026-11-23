@@ -4,6 +4,7 @@
 #include "ProjectSchedulerFixture.h"
 #include "project/LegacyStyleAdapter.h"
 #include "project/ArrangerClipAssignment.h"
+#include "project/ArrangerPartEdits.h"
 #include "project/ProjectFile.h"
 #include <chrono>
 #include <cmath>
@@ -324,6 +325,132 @@ public:
     int getOutputLatencyInSamples() override { return 0; }
     int getInputLatencyInSamples() override { return 0; }
 };
+
+void testArrangerParts()
+{
+    using namespace keys;
+    CHECK(int(encodeStyle(StyleTimeline::starter())["version"]) == 2);
+    auto timeline = StyleTimeline::starter();
+    timeline.assignments[mainBSection] = timeline.assignments[mainASection];
+    ArrangerPartEdits edits(timeline);
+
+    ProjectDocument project;
+    project.master = BusId{1};
+    project.buses.push_back({project.master, "Master", {}, 2, {}, {}});
+    Track track;
+    track.id = TrackId{1};
+    track.name = "Diva";
+    track.instrument = Instrument::plugin;
+    track.output = project.master;
+    track.mixer = {0.75, -0.25, false, true};
+    track.instrumentSlot = PluginSlot{PluginId{2}, "AU", "aumu,Diva,Keys", "1",
+                                      PluginStateId{1}, false, "Diva", "Vendor"};
+    project.tracks.push_back(track);
+    project.pluginStates.push_back({PluginStateId{1}, juce::MemoryBlock("preset A", 8)});
+    const MidiSource source{{{1, 20, 30, 3, 64, 101}, {2, 70, 30, 4, 66, 90}},
+                            {{3, 31, 0xb2, 64, 127}, {4, 31, 0xc2, 7, 0}, {5, 90, 0xe2, 0, 64}}};
+    const auto revision = std::make_shared<const ClipRevision>(RevisionId{1}, 100, source);
+    project.clips.contents.push_back({ContentId{1}, "Clip", RevisionId{1}, {revision}});
+    project.clips.instances.push_back({InstanceId{1}, ContentId{1}, 30, 50});
+    project.arrangement.push_back({PlacementId{1}, track.id, InstanceId{1}, 0});
+    PartSnapshot a, b;
+    CHECK(snapshotArrangerPart(a, project, track.id, InstanceId{1}, RevisionId{2}).failed());
+    CHECK(snapshotArrangerPart(a, project, track.id, InstanceId{1}, RevisionId{1}).wasOk());
+    CHECK(a.part.length == 50 && a.part.notes.size() == 2 && a.part.events.size() == 2);
+    CHECK((a.part.notes[0] == StylePartNote{1, 0, 20, 3, 64, 101}));
+    CHECK((a.part.notes[1] == StylePartNote{2, 40, 10, 4, 66, 90}));
+    CHECK((a.part.events[0] == StylePartEvent{3, 1, 0xb2, 64, 127}));
+    CHECK((a.part.events[1] == StylePartEvent{4, 1, 0xc2, 7, 0}));
+    CHECK(a.part.format == "AU" && a.part.identifier == "aumu,Diva,Keys" && a.state[7] == 'A');
+    const std::array<std::uint8_t, 1> detachedPreset{'B'};
+    CHECK(snapshotArrangerPart(b, project, track.id, InstanceId{1}, RevisionId{1}, {}, detachedPreset).wasOk());
+    project = {}; // Assigned snapshots retain their data with no source project.
+
+    CHECK(edits.assign(mainASection, a).wasOk());
+    auto& mainA = timeline.parts.sections[mainASection];
+    const auto first = mainA.front().id;
+    CHECK(edits.undo() && mainA.empty());
+    CHECK(edits.redo() && mainA.front().id == first);
+    CHECK(edits.assign(mainASection, b).wasOk());
+    const auto second = mainA.back().id;
+    CHECK(first != second && timeline.parts.states[0].bytes[7] == 'A' && timeline.parts.states[1].bytes[0] == 'B');
+    CHECK(edits.assign(mainBSection, b, first).failed());
+    const auto legacyDrums = style::Parts::legacyId(mainBSection, drumsTrack);
+    CHECK(edits.assign(mainBSection, b, legacyDrums).wasOk());
+    CHECK(mainA.size() == 2 && timeline.parts.sections[mainBSection][0].id == legacyDrums);
+    CHECK(edits.remove(mainBSection, legacyDrums).wasOk() && timeline.parts.sections[mainBSection].empty());
+    CHECK(edits.undo() && timeline.parts.sections[mainBSection].size() == 1);
+    CHECK(edits.redo() && timeline.parts.sections[mainBSection].empty());
+
+    const auto firstMix = mainA.front().mixer;
+    b.part.name = "Replacement";
+    b.part.mixer = {1, 1, true, false};
+    CHECK(edits.assign(mainASection, b, first).wasOk());
+    CHECK(mainA.front().id == first && mainA.front().mixer == firstMix && mainA.back().id == second);
+    CHECK(edits.undo() && mainA.front().name == "Diva");
+    CHECK(edits.redo() && mainA.front().name == "Replacement");
+    CHECK(edits.remove(mainASection, second).wasOk());
+    CHECK(edits.undo() && mainA.back().id == second);
+    CHECK(edits.redo() && mainA.size() == 1);
+    CHECK(edits.assign(mainASection, a).wasOk());
+    CHECK(static_cast<std::uint32_t>(mainA.back().id) > static_cast<std::uint32_t>(second));
+    timeline.parts.legacyMix[mainASection][bassTrack] = StylePartMixer{0.5, 0};
+    edits.invalidate();
+    CHECK(!edits.undo());
+
+    juce::TemporaryFile path(juce::File::getCurrentWorkingDirectory().getNonexistentChildFile("arranger-parts", ".keysstyle"));
+    CHECK(style::saveStyle(path.getFile(), timeline).wasOk());
+    const auto saved = path.getFile().loadFileAsString();
+    auto restored = style::loadStyle(path.getFile());
+    CHECK(restored && restored->parts == timeline.parts && restored->assignments == timeline.assignments);
+    CHECK(int(encodeStyle(*restored)["version"]) == 3);
+    CHECK(!LegacyStyleAdapter::decode(encodeStyle(*restored)));
+    CHECK(style::saveStyle(path.getFile(), timeline, [&](StyleTimeline& next)
+    {
+        next.parts.states[0].bytes.clear();
+        return juce::Result::fail("capture failed");
+    }).failed());
+    CHECK(path.getFile().loadFileAsString() == saved);
+    CHECK(style::saveStyle(path.getFile(), timeline, [&](StyleTimeline& next)
+    {
+        next.parts.states[0].bytes.resize(style::maxStateBytes + 1);
+        return juce::Result::ok();
+    }).failed());
+    CHECK(path.getFile().loadFileAsString() == saved);
+    CHECK(style::saveStyle(path.getFile(), timeline, [&](StyleTimeline&) -> juce::Result
+    {
+        throw 1;
+    }).failed());
+    CHECK(path.getFile().loadFileAsString() == saved);
+
+    auto malformed = timeline;
+    malformed.parts.sections[mainASection][0].state = PartId{999};
+    CHECK(!decodeStyle(encodeStyle(malformed)));
+    malformed = timeline;
+    malformed.parts.sections[mainASection][1].id = first;
+    CHECK(!decodeStyle(encodeStyle(malformed)));
+    malformed = timeline;
+    malformed.parts.sections[mainASection][0].notes[0].channel = 17;
+    CHECK(!decodeStyle(encodeStyle(malformed)));
+    malformed = timeline;
+    malformed.assignments[mainASection].last = StyleTimeline::maxBars;
+    CHECK(!decodeStyle(encodeStyle(malformed)));
+    auto badBase64 = encodeStyle(timeline);
+    auto* parts = badBase64["parts"].getArray();
+    auto* states = parts->getReference(3).getArray();
+    states->getReference(0).getArray()->set(1, "bad!");
+    CHECK(!decodeStyle(badBase64));
+    auto wrongVersion = encodeStyle(timeline);
+    wrongVersion.getDynamicObject()->setProperty("version", 2);
+    CHECK(!decodeStyle(wrongVersion));
+    CHECK(path.getFile().replaceWithText(saved + "{}"));
+    CHECK(!style::loadStyle(path.getFile()));
+
+    timeline.parts.states[0].bytes.resize(style::maxStateBytes, 0x7e);
+    CHECK(style::saveStyle(path.getFile(), timeline).wasOk());
+    restored = style::loadStyle(path.getFile());
+    CHECK(restored && restored->parts.states[0].bytes == timeline.parts.states[0].bytes);
+}
 
 void testDrumAssignment()
 {
@@ -708,6 +835,7 @@ int main(int argc, char** argv)
     }
     const auto legacy = legacyStyle();
     const auto imported = testLegacyImports(legacy);
+    testArrangerParts();
     testDrumAssignment();
     testAssignedSectionTransitions();
     testDocument();
