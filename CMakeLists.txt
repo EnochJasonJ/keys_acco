@@ -158,3 +158,46 @@ if(KEYS_WEB_UI)
     target_include_directories(MidiArranger PRIVATE src "${frontend_build}")
     target_link_libraries(MidiArranger PRIVATE juce::juce_gui_extra)
 endif()
+
+option(KEYS_PLUGIN_HOSTING "Build macOS plugin discovery and hosting infrastructure" ${APPLE})
+if(KEYS_PLUGIN_HOSTING AND APPLE)
+    function(keys_plugin_modules target)
+        target_compile_definitions(${target} PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=1
+            JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+        target_link_libraries(${target} PRIVATE juce::juce_audio_processors_headless juce::juce_recommended_config_flags)
+    endfunction()
+
+    juce_add_console_app(KeysPluginScanner PRODUCT_NAME "Keys Plugin Scanner")
+    target_sources(KeysPluginScanner PRIVATE src/plugins/ScannerMain.cpp)
+    keys_plugin_modules(KeysPluginScanner)
+
+    target_sources(MidiArranger PRIVATE src/plugins/PluginRegistry.cpp src/plugins/ScannerProcess.cpp
+        src/plugins/PluginLifecycle.cpp)
+    target_compile_definitions(MidiArranger PRIVATE KEYS_PLUGIN_HOSTING=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=1)
+    find_library(KEYS_CORE_AUDIO_KIT CoreAudioKit REQUIRED)
+    target_link_libraries(MidiArranger PRIVATE juce::juce_audio_processors "${KEYS_CORE_AUDIO_KIT}")
+    add_dependencies(MidiArranger KeysPluginScanner)
+    set_property(TARGET MidiArranger APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:KeysPluginScanner>")
+    add_custom_command(TARGET MidiArranger POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:MidiArranger>/Contents/Helpers"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:KeysPluginScanner>"
+            "$<TARGET_BUNDLE_DIR:MidiArranger>/Contents/Helpers/KeysPluginScanner"
+        VERBATIM)
+    option(KEYS_BUILD_PLUGIN_TESTS "Build plugin scanner and registry tests" OFF)
+    if(KEYS_BUILD_PLUGIN_TESTS)
+        enable_testing()
+        add_executable(KeysPluginScannerTests tests/PluginScannerTests.cpp src/plugins/ScannerProcess.cpp
+            src/plugins/PluginRegistry.cpp)
+        target_include_directories(KeysPluginScannerTests PRIVATE src)
+        target_compile_definitions(KeysPluginScannerTests PRIVATE JUCE_USE_CURL=0)
+        target_link_libraries(KeysPluginScannerTests PRIVATE juce::juce_core juce::juce_recommended_config_flags)
+        add_dependencies(KeysPluginScannerTests KeysPluginScanner)
+        add_test(NAME KeysPluginScannerTests COMMAND KeysPluginScannerTests "$<TARGET_FILE:KeysPluginScanner>")
+        add_executable(KeysPluginLifecycleTests tests/PluginLifecycleTests.cpp src/plugins/PluginLifecycle.cpp)
+        target_include_directories(KeysPluginLifecycleTests PRIVATE src)
+        target_compile_definitions(KeysPluginLifecycleTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+        target_link_libraries(KeysPluginLifecycleTests PRIVATE juce::juce_audio_processors "${KEYS_CORE_AUDIO_KIT}"
+            juce::juce_recommended_config_flags)
+        add_test(NAME KeysPluginLifecycleTests COMMAND KeysPluginLifecycleTests)
+    endif()
+endif()

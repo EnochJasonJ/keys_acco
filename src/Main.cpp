@@ -6,6 +6,9 @@
 #include "TimelineGrid.h"
 #include "PianoRoll.h"
 #include "DeviceRender.h"
+#if KEYS_PLUGIN_HOSTING
+#include "plugins/PluginRegistry.h"
+#endif
 #include <deque>
 #if KEYS_WEB_UI
 #include "WebTransport.h"
@@ -703,6 +706,28 @@ private:
         if (&browser != webTransport.get())
             return keys::transportResult(false, "React view is inactive");
         const auto type = request.getProperty("type", {}).toString();
+        if (type == "plugins")
+        {
+#if KEYS_PLUGIN_HOSTING
+            const auto action = request["action"].toString();
+            if (!request["version"].isInt() || static_cast<int>(request["version"]) != keys::plugins::protocolVersion
+                || (action != "status" && action != "scan"))
+                return keys::transportResult(false, "Invalid plugin browser request");
+            if (!pluginRegistry)
+            {
+                const auto helper = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
+                    .getParentDirectory().getSiblingFile("Helpers").getChildFile("KeysPluginScanner");
+                const auto cache = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                    .getChildFile("Keys").getChildFile("PluginCatalog-v1.json");
+                pluginRegistry = std::make_unique<keys::plugins::PluginRegistry>(helper, cache);
+            }
+            if (action == "scan")
+                pluginRegistry->startScan();
+            return pluginRegistry->status();
+#else
+            return keys::transportResult(false, "Plugin discovery is unavailable in this build");
+#endif
+        }
         if (type == "composition")
             return composition.request(request);
         if (quitting || styleDecisionPending || styleChooser)
@@ -2080,6 +2105,9 @@ private:
     juce::TextButton webToggle { "React UI" };
     juce::String webFileStatus;
     std::unique_ptr<keys::WebTransport> webTransport;
+#if KEYS_PLUGIN_HOSTING
+    std::unique_ptr<keys::plugins::PluginRegistry> pluginRegistry;
+#endif
     keys::Composition composition { deviceRender, live, [this] { return ensureAudio(); },
         [this](const char* event, juce::var state)
         {

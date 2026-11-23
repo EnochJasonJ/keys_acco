@@ -1,0 +1,12 @@
+.plugin-browser { padding: 14px; }
+.plugin-browser header, .plugin-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.plugin-browser header h2 { flex: 1; margin: 0; font-size: 15px; }
+.plugin-filters { margin-top: 12px; }
+.plugin-filters :is(input, select) {
+  background: var(--canvas); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 3px; padding: 5px 7px;
+}
+.plugin-browser table { border-collapse: collapse; width: 100%; margin-top: 8px; }
+.plugin-browser :is(th, td) { border-bottom: 1px solid var(--line); padding: 6px; text-align: left; }
+.plugin-browser th { background: var(--toolbar); }
+.plugin-browser li { overflow-wrap: anywhere; }

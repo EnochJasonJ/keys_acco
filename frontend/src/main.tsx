@@ -5,6 +5,7 @@ import { initialState, sections, sendCommand, sendShortcut, subscribe, sectionLa
 import type { Command, Transport } from './bridge';
 import { Arrange } from './Arrange';
 import { CompositionView } from './CompositionView';
+import { PluginBrowser } from './PluginBrowser';
 import { Icon } from './Icon';
 import './transport.css';
 
@@ -52,6 +53,12 @@ function App() {
   const store = useRef<Transport | undefined>(undefined);
   const [composing, setComposing] = useState(false);
   const compositionOpen = useRef(false);
+  const pluginBrowserOpen = useRef(false);
+  const [browsing, setBrowsing] = useState(false);
+  function showPluginBrowser(next: boolean) {
+    pluginBrowserOpen.current = next;
+    setBrowsing(next);
+  }
   function showComposition(next: boolean) {
     compositionOpen.current = next;
     setComposing(next);
@@ -78,7 +85,7 @@ function App() {
 
     function keyDown(event: KeyboardEvent) {
       const target = event.target;
-      if (compositionOpen.current || !store.current || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+      if (compositionOpen.current || pluginBrowserOpen.current || !store.current || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
           || (target instanceof Element && target.closest('input, textarea, select, [contenteditable]')))
         return;
       if (event.key.length !== 1) return;
@@ -113,6 +120,7 @@ function App() {
     : state?.playing ? 'Playing' : 'Stopped';
   const next = state?.queued ?? (state?.playing && state.active !== state.selected ? state.selected : null);
 
+  if (browsing) return <PluginBrowser close={() => showPluginBrowser(false)} />;
   if (composing) return <CompositionView close={() => showComposition(false)} />;
 
   return (
@@ -142,6 +150,7 @@ function App() {
           </div>
         </section>
         <section className="section-strip" aria-label="Arranger sections">
+          <button onClick={() => showPluginBrowser(true)}>Plugin Browser</button>
           <button onClick={() => showComposition(true)}><Icon name="piano" /> MIDI Project</button>
           <div className="sections">
             {sections.map(section => {
