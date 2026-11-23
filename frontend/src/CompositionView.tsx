@@ -176,7 +176,7 @@ export function CompositionView({ close }: { close: () => void }) {
   if (pickingInstrument && state) return <PluginBrowser close={() => setPickingInstrument(false)}
     selectInstrument={plugin => {
       setPickingInstrument(false);
-      void send({ action: 'loadInstrument', track: state.track, format: plugin.format, identifier: plugin.id });
+      void send({ action: 'loadInstrument', track: state.track, generation: hosted?.generation ?? 0, format: plugin.format, identifier: plugin.id });
     }} />;
 
   return <main className="composition">
@@ -227,6 +227,7 @@ export function CompositionView({ close }: { close: () => void }) {
             <Icon name={track.instrument === 'Drums' ? 'drums' : 'bass'} /> <span>{track.name}</span>
           </button>)}
         </div>
+        {Boolean(state?.pendingInstruments) && <p role="status">Pending instrument loads: {state?.pendingInstruments}</p>}
         {hosted && !!state?.track && <div className="comp-clip-links">
           <button disabled={disabled || playing || hosted.loading} onClick={() => setPickingInstrument(true)}>Instrument</button>
           {hosted.loading && <span role="status">{hosted.status === 'restoring' ? 'Restoring instrument…' : 'Loading instrument…'}</span>}
@@ -235,11 +236,15 @@ export function CompositionView({ close }: { close: () => void }) {
             {hosted.status === 'failed' ? 'Instrument failed to load. ' : ''}{hosted.error}
           </span>}
           {hosted.ready && <button disabled={disabled || hosted.loading}
-            onClick={() => void send({ action: 'instrumentEditor' })}>Open editor</button>}
+            onClick={() => void send({ action: 'instrumentEditor', track: state.track, generation: hosted.generation })}>Open editor</button>}
           {hosted.name && !hosted.loading && <button disabled={disabled || playing}
-            onClick={() => void send({ action: 'instrumentBypass', bypass: !hosted.bypass })}>
+            onClick={() => void send({ action: 'instrumentBypass', track: state.track, generation: hosted.generation, bypass: !hosted.bypass })}>
             {hosted.bypass ? 'Use hosted instrument' : `Use built-in ${hosted.fallback}`}
           </button>}
+          {hosted.name && !hosted.bypass && !hosted.loading && !hosted.ready &&
+            <button disabled={disabled || playing} onClick={() => void send({
+              action: 'retryInstrument', track: state.track, generation: hosted.generation
+            })}>Retry instrument</button>}
           {hosted.name && !hosted.loading && (!hosted.ready || hosted.bypass) && <span role="status">
             Preview uses built-in {hosted.fallback}
           </span>}

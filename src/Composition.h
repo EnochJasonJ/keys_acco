@@ -5,6 +5,7 @@
 #include "ProjectQuit.h"
 #include "project/MidiEditService.h"
 #include "project/ProjectFile.h"
+#include <map>
 #include <juce_gui_basics/juce_gui_basics.h>
 
 namespace keys
@@ -31,6 +32,8 @@ public:
     void setStyleAssignment(StyleAssignment callback) { assignStyle = std::move(callback); }
 #if KEYS_PLUGIN_HOSTING
     using PluginLookup = std::function<juce::String(const juce::String&, const juce::String&)>;
+    using PluginLoader = std::function<void(plugins::PluginLoadRequest, std::function<void(plugins::PluginLoadResult)>)>;
+    void setPluginLoader(PluginLoader loader) { pluginLoader = std::move(loader); }
     void setPluginLookup(PluginLookup lookup) { pluginLookup = std::move(lookup); }
 #endif
     juce::Result openFrom(const juce::File& file);
@@ -50,20 +53,37 @@ private:
     juce::var reply(const juce::String& error = {}, bool conflict = false) const;
 
 #if KEYS_PLUGIN_HOSTING
-    juce::Result loadInstrument(const juce::String& format, const juce::String& identifier, bool restore);
+    struct InstrumentRequest { plugins::PluginIdentity identity; bool restore; };
+    struct InstrumentSlot
+    {
+        std::unique_ptr<plugins::HostedInstrument> processor;
+        std::unique_ptr<juce::DocumentWindow> editor; // Destroyed before the processor.
+        std::optional<InstrumentRequest> pending;
+        DeviceRender::Configuration device;
+        std::uint32_t generation = 0;
+        bool loading = false, restoring = false, missing = false;
+        juce::String error;
+    };
+
+    juce::Result enqueueInstrument(project::TrackId, const juce::String& format, const juce::String& identifier, bool restore);
     juce::Result captureInstrumentState();
-    juce::Result showInstrumentEditor();
-    void retireInstrument();
-    void restoreSelectedInstrument();
-    juce::var instrumentState() const;
+    juce::Result captureInstrumentState(project::ProjectDocument& candidate, bool& modified);
+    juce::Result showInstrumentEditor(project::TrackId);
+    juce::Result deleteHostedTrack(project::TrackId);
+    void restoreInstruments();
+    void scheduleInstrumentLoads(unsigned delay = 0);
+    void pumpInstrumentLoads();
+    juce::var instrumentState(project::TrackId) const;
+    unsigned pendingInstrumentCount() const;
     PluginLookup pluginLookup;
-    std::unique_ptr<plugins::HostedInstrument> hosted;
-    std::unique_ptr<juce::DocumentWindow> pluginEditor;
-    project::TrackId hostedTrack {};
-    std::uint64_t loadGeneration = 0;
-    bool instrumentLoading = false, previewUsesHosted = false;
-    bool instrumentMissing = false, instrumentRestoring = false;
-    juce::String instrumentError;
+    PluginLoader pluginLoader = plugins::loadPlugin;
+    // Message-thread ownership. Keep in-flight state across project replacement
+    // until the old vendor creation returns, even after its slot is erased.
+    std::map<project::TrackId, InstrumentSlot> instruments;
+    plugins::HostedInstrument* previewInstrument = nullptr; // Borrowed only until detach.
+    std::uint32_t instrumentGeneration = 0;
+    bool instrumentInFlight = false, instrumentPumpScheduled = false;
+    mutable unsigned cachedDeviceEpoch = 0;
 #endif
 
     DeviceRender& audio;

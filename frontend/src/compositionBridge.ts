@@ -7,7 +7,8 @@ export type CompositionState = {
   version: 1; epoch: number; revision: number; title: string; dirty: boolean; busy: boolean; fileError: string;
   tracks: { id: number; name: string; instrument: string }[];
   clips: { id: number; placement: number; start: number; name: string; linked: boolean }[];
-  hostedInstrument?: { loading: boolean; ready: boolean;
+  pendingInstruments?: number;
+  hostedInstrument?: { loading: boolean; ready: boolean; generation: number;
     status?: 'restoring' | 'loading' | 'missing' | 'failed' | 'ready' | 'bypassed' | 'pending' | 'none'; error: string; name: string; vendor: string;
     format: string; bypass: boolean; fallback: string };
   track: number; clip: MidiClip | null; clipboard: boolean; canUndo: boolean; canRedo: boolean; playing: boolean;
@@ -22,9 +23,10 @@ export type Action =
   | { action: 'adjust'; ids: number[]; start: number; end: number; pitch: number; velocity?: number }
   | { action: 'copy' | 'cut' | 'delete' | 'quantize' | 'duplicate'; ids: number[]; grid?: number }
   | { action: 'paste'; tick: number }
-  | { action: 'independent' | 'instrumentEditor' }
-  | { action: 'loadInstrument'; track: number; format: string; identifier: string }
-  | { action: 'instrumentBypass'; bypass: boolean };
+  | { action: 'independent' }
+  | { action: 'instrumentEditor' | 'retryInstrument'; track: number; generation: number }
+  | { action: 'loadInstrument'; track: number; generation: number; format: string; identifier: string }
+  | { action: 'instrumentBypass'; track: number; generation: number; bypass: boolean };
 
 const native = getNativeFunction('keysRequest');
 const stateEvent = 'keys.composition.v1';

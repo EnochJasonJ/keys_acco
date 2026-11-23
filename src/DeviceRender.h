@@ -29,11 +29,16 @@ public:
         setWhileLocked(preview, next);
     }
 
-    struct Configuration { unsigned rate, frames; };
+    struct Configuration
+    {
+        unsigned rate = 0, frames = 0, epoch = 0;
+        bool operator==(const Configuration&) const = default;
+    };
     Configuration configuration() const noexcept
     {
         const auto value = config.load(std::memory_order_acquire);
-        return {static_cast<unsigned>(value >> 32), static_cast<unsigned>(value)};
+        return {static_cast<unsigned>((value >> frameBits) & rateMask),
+                static_cast<unsigned>(value & frameMask), static_cast<unsigned>(value >> configBits)};
     }
     unsigned sampleRate() const noexcept { return configuration().rate; }
 
@@ -52,9 +57,9 @@ public:
                 preview->audioDeviceStopped();
         }
         previewInterrupted = false;
-        const auto value = device ? (static_cast<std::uint64_t>(std::lround(deviceRate)) << 32)
-            | static_cast<unsigned>(device->getCurrentBufferSizeSamples()) : 0;
-        config.store(value, std::memory_order_release);
+        const auto frames = device ? device->getCurrentBufferSizeSamples() : 0;
+        publishConfiguration(device && frames <= 65536 ? static_cast<unsigned>(std::lround(deviceRate)) : 0,
+                             device && frames <= 65536 ? static_cast<unsigned>(frames) : 0);
     }
 
     void audioDeviceStopped() override
@@ -64,7 +69,7 @@ public:
         if (preview)
             preview->audioDeviceStopped();
         device = nullptr;
-        config.store(0, std::memory_order_release);
+        publishConfiguration(0, 0);
     }
 
     void audioDeviceIOCallbackWithContext(const float* const* inputs, int numInputs, float* const* outputs,
@@ -92,6 +97,18 @@ public:
     }
 
 private:
+    // The existing device owner serializes writers. One atomic provides a
+    // coherent snapshot, including same-rate and same-size device restarts.
+    static constexpr unsigned frameBits = 17, configBits = frameBits + 19;
+    static constexpr std::uint64_t frameMask = (1ull << frameBits) - 1, rateMask = (1ull << 19) - 1;
+
+    void publishConfiguration(unsigned rate, unsigned frames) noexcept
+    {
+        const auto epoch = (config.load(std::memory_order_relaxed) >> configBits) + 1;
+        config.store((epoch << configBits) | (std::uint64_t{rate} << frameBits) | frames,
+                     std::memory_order_release);
+    }
+
     bool legacyActive() const noexcept
     {
         return live.isPlaying() || live.recording.load(std::memory_order_acquire) != 0;

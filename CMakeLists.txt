@@ -211,5 +211,16 @@ if(KEYS_PLUGIN_HOSTING AND APPLE)
         target_link_libraries(KeysProjectPlaybackTests PRIVATE juce::juce_audio_processors juce::juce_audio_devices
             "${KEYS_CORE_AUDIO_KIT}" juce::juce_recommended_config_flags)
         add_test(NAME KeysProjectPlaybackTests COMMAND KeysProjectPlaybackTests)
+        add_executable(KeysHostedProjectTests tests/HostedProjectTests.cpp
+            src/Composition.cpp src/CompositionHosted.cpp src/plugins/PluginLifecycle.cpp
+            src/plugins/PluginRegistry.cpp src/plugins/ScannerProcess.cpp src/editing/MidiRevisionPlayer.cpp
+            src/engine/AudioEngine.cpp src/engine/RenderPlan.cpp src/engine/TrackEdits.cpp
+            src/project/ProjectDocument.cpp src/project/ProjectFile.cpp src/project/LegacyStyleAdapter.cpp
+            src/project/MidiEditService.cpp)
+        target_include_directories(KeysHostedProjectTests PRIVATE src)
+        target_compile_definitions(KeysHostedProjectTests PRIVATE KEYS_PLUGIN_HOSTING=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+        target_link_libraries(KeysHostedProjectTests PRIVATE juce::juce_audio_processors juce::juce_audio_devices
+            "${KEYS_CORE_AUDIO_KIT}" "-framework CoreFoundation" juce::juce_recommended_config_flags)
+        add_test(NAME KeysHostedProjectTests COMMAND KeysHostedProjectTests)
     endif()
 endif()
