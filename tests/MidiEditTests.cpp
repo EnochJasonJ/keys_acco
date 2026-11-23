@@ -1,4 +1,6 @@
 #include "editing/MidiRevisionPlayer.h"
+#include "editing/ProjectTimeline.h"
+#include <tuple>
 #include "CompositionPreview.h"
 #include "DeviceRender.h"
 #include "ProjectQuit.h"
@@ -796,6 +798,208 @@ void benchmark()
     std::printf("retained MIDI note payload,%.2f MiB\n", count * (edits + 1) * sizeof(MidiNote) / (1024.0 * 1024.0));
     std::printf("peak RSS baseline,%.2f MiB\npeak RSS after edits and freeze,%.2f MiB\n", baselineRam, peakEditRam);
 }
+ProjectDocument arrangementFixture()
+{
+    auto project = projectWith({{{1, 0, 240, 1, 60, 100}, {2, 240, 720, 1, 60, 110}}, {}});
+    project.clips.instances[0].offset = 120;
+    project.clips.instances[0].length = 840;
+    auto second = project.tracks.front();
+    second.id = TrackId{101};
+    project.tracks.push_back(second);
+    project.arrangement.push_back({PlacementId{2}, second.id, linked, 480});
+    project.arrangement.push_back({PlacementId{3}, track, linked, 840});
+    return project;
+}
+
+std::uint64_t arrangementSample(std::uint64_t tick, unsigned rate, unsigned bpm)
+{
+    return (tick * rate * 60 + 960 * bpm - 1) / (960 * bpm);
+}
+
+using TraceEvent = std::tuple<std::uint64_t, engine::EventKind, unsigned, std::uint64_t>;
+using ArrangementTrace = std::array<std::vector<TraceEvent>, 2>;
+
+ProjectTimeline::RenderResult renderTimeline(ProjectTimeline& timeline, unsigned frames,
+                                              std::span<ProjectTimeline::TrackBlock> output)
+{
+    heapOperations = 0;
+    inCallback = true;
+    const auto result = timeline.render(frames, output);
+    inCallback = false;
+    CHECK(heapOperations == 0);
+    return result;
+}
+
+ArrangementTrace traceArrangement(ProjectTimeline& timeline, unsigned frames, std::uint64_t until)
+{
+    std::array<ProjectTimeline::TrackBlock, 2> storage;
+    ArrangementTrace trace;
+    while (timeline.playing() && timeline.samplePosition() < until)
+    {
+        const auto start = timeline.samplePosition();
+        CHECK(renderTimeline(timeline, frames, storage) == ProjectTimeline::RenderResult::ok);
+        for (std::size_t i = 0; i < storage.size(); ++i)
+        {
+            CHECK(storage[i].track == TrackId{100u + static_cast<unsigned>(i)});
+            for (const auto& timed : storage[i].midi.events())
+            {
+                CHECK(timed.frame < frames && timed.event.track == storage[i].track);
+                if (start + timed.frame < until)
+                    trace[i].emplace_back(start + timed.frame, timed.event.kind, timed.event.note, timed.event.generation);
+            }
+        }
+    }
+    return trace;
+}
+
+void arrangementTiming()
+{
+    using Kind = engine::EventKind;
+    for (const unsigned rate : {44100u, 48000u})
+    {
+        ArrangementTrace reference;
+        for (const unsigned frames : {128u, 256u, 512u})
+        {
+            auto prepared = ProjectTimeline::prepare(arrangementFixture(), rate, 137);
+            CHECK(prepared.timeline && prepared.timeline->trackCount() == 2 && prepared.timeline->endTick() == 1800);
+            auto& timeline = *prepared.timeline;
+            CHECK(timeline.start() && !timeline.seek(60) && !timeline.setLoop(0, 900));
+            const auto trace = traceArrangement(timeline, frames, 100000);
+            const auto sample = [&](std::uint64_t tick) { return arrangementSample(tick, rate, 137); };
+            const auto& top = trace[0];
+            const auto& other = trace[1];
+            CHECK(top.size() == 10 && other.size() == 5 && !timeline.playing());
+            CHECK((top[1] == TraceEvent{0, Kind::clipOn, 1, 1}));
+            CHECK(std::get<0>(top[2]) == sample(120) && std::get<1>(top[2]) == Kind::clipOff);
+            CHECK(std::get<0>(top[3]) == sample(120) && std::get<1>(top[3]) == Kind::clipOn);
+            CHECK(std::get<0>(top[4]) == sample(840) && std::get<3>(top[4]) == 0);
+            CHECK(std::get<0>(top[9]) == sample(1800) && std::get<3>(top[9]) == 0);
+            CHECK(std::get<0>(other[1]) == sample(480) && std::get<1>(other[1]) == Kind::clipOn && std::get<2>(other[1]) == 1);
+            if (frames == 128)
+                reference = trace;
+            else
+                CHECK(reference == trace);
+
+            CHECK(timeline.seek(60) && timeline.start());
+            const auto sought = traceArrangement(timeline, frames, 100000);
+            CHECK(std::get<0>(sought[0][0]) == sample(120) && std::get<1>(sought[0][0]) == Kind::replaceClip);
+            CHECK(std::get<2>(sought[0][1]) == 2 && std::get<1>(sought[0][1]) == Kind::clipOn);
+
+            CHECK(timeline.seek(0) && timeline.setLoop(0, 961) && timeline.start());
+            const auto looped = traceArrangement(timeline, frames, sample(961ull * 400));
+            std::size_t cycles = 0;
+            for (const auto& [at, kind, note, generation] : looped[0])
+                if (kind == Kind::clipOn && note == 1 && at == sample(961ull * cycles))
+                    ++cycles;
+            CHECK(cycles == 400);
+            timeline.stop();
+            CHECK(timeline.needsCleanup() && !timeline.start());
+            std::array<ProjectTimeline::TrackBlock, 2> output;
+            CHECK(renderTimeline(timeline, frames, output) == ProjectTimeline::RenderResult::ok);
+            CHECK(!timeline.needsCleanup());
+            for (const auto& route : output)
+                for (const auto& event : route.midi.events())
+                    CHECK(event.frame == 0 && event.event.kind == Kind::replaceClip && event.event.generation == 0);
+        }
+    }
+}
+
+void arrangementExactBoundary()
+{
+    using Kind = engine::EventKind;
+    auto project = projectWith({{{1, 0, 128, 2, 60, 100}}, {}}, 128);
+    auto prepared = ProjectTimeline::prepare(project, 48000, 125); // Exactly 24 frames/tick.
+    CHECK(prepared.timeline && prepared.timeline->start());
+    auto& timeline = *prepared.timeline;
+    std::array<ProjectTimeline::TrackBlock, 1> output;
+    for (int block = 0; block < 6; ++block)
+    {
+        CHECK(renderTimeline(timeline, 512, output) == ProjectTimeline::RenderResult::ok);
+        CHECK(output[0].midi.count == (block == 0 ? 2u : 0u));
+    }
+    CHECK(timeline.samplePosition() == 3072);
+    CHECK(renderTimeline(timeline, 512, output) == ProjectTimeline::RenderResult::ok);
+    CHECK(!timeline.playing() && output[0].midi.count == 1);
+    const auto cleanup = output[0].midi.events().front();
+    CHECK(cleanup.frame == 0 && cleanup.event.kind == Kind::replaceClip && cleanup.event.generation == 0);
+
+    const auto far = std::numeric_limits<std::uint32_t>::max() - 128;
+    project.arrangement.front().start = far;
+    prepared = ProjectTimeline::prepare(project, 48000, 125);
+    CHECK(prepared.timeline && prepared.timeline->seek(far) && prepared.timeline->start());
+    CHECK(prepared.timeline->samplePosition() == std::uint64_t{far} * 24);
+    CHECK(renderTimeline(*prepared.timeline, 512, output) == ProjectTimeline::RenderResult::ok);
+    CHECK(output[0].midi.count == 2 && output[0].midi.storage[1].frame == 0);
+}
+
+void arrangementErrors()
+{
+    auto project = arrangementFixture();
+    project.arrangement.back().start = 839;
+    CHECK(ProjectTimeline::prepare(project, 48000, 120).error.contains("Overlapping"));
+    project.arrangement.back().start = std::numeric_limits<std::uint32_t>::max();
+    CHECK(ProjectTimeline::prepare(project, 48000, 120).error.contains("tick range"));
+    CHECK(!ProjectTimeline::prepare(project, 0, 120).timeline);
+    CHECK(!ProjectTimeline::prepare(project, 48000, 0).timeline);
+
+    MidiSource dense;
+    for (unsigned i = 1; i <= 1024; ++i)
+        dense.notes.push_back({i, 0, 120, 1, 60, 100});
+    project = projectWith(std::move(dense));
+    auto independent = project.tracks.front();
+    independent.id = TrackId{101};
+    project.tracks.push_back(independent);
+    project.clips.contents.push_back({fork, "Independent", initial,
+        {std::make_shared<const ClipRevision>(initial, 960, MidiSource{{{1, 0, 120, 1, 60, 100}}, {}})}});
+    project.clips.instances[1].content = fork;
+    project.arrangement.push_back({PlacementId{2}, independent.id, linked, 0});
+    auto prepared = ProjectTimeline::prepare(project, 48000, 120);
+    CHECK(prepared.timeline && prepared.timeline->start());
+    std::array<ProjectTimeline::TrackBlock, 2> output;
+    CHECK(renderTimeline(*prepared.timeline, 0, output) == ProjectTimeline::RenderResult::invalidBlock);
+    CHECK(renderTimeline(*prepared.timeline, 1025, output) == ProjectTimeline::RenderResult::invalidBlock);
+    CHECK(renderTimeline(*prepared.timeline, 128, {}) == ProjectTimeline::RenderResult::invalidBlock);
+    CHECK(renderTimeline(*prepared.timeline, 128, output) == ProjectTimeline::RenderResult::eventOverflow);
+    CHECK(output[0].midi.overflow && output[0].midi.count == 1
+          && output[0].midi.storage[0].event.kind == engine::EventKind::replaceClip);
+    CHECK(!output[1].midi.overflow && output[1].midi.count == 2
+          && output[1].midi.storage[1].event.kind == engine::EventKind::clipOn);
+    CHECK(renderTimeline(*prepared.timeline, 128, output) == ProjectTimeline::RenderResult::ok);
+    CHECK(!output[0].midi.overflow && output[0].midi.count == 0);
+}
+
+void arrangementBenchmark()
+{
+    MidiSource source;
+    for (unsigned tick = 0; tick < 3840; tick += 30)
+        source.notes.push_back({tick + 1, tick, 15, 1, 60, 100});
+    auto project = projectWith(std::move(source), 3840);
+    for (unsigned i = 1; i < 8; ++i)
+    {
+        auto next = project.tracks.front();
+        next.id = TrackId{100 + i};
+        project.tracks.push_back(next);
+        project.arrangement.push_back({PlacementId{i + 1}, next.id, first, i});
+    }
+    std::vector<ProjectTimeline::TrackBlock> output(8);
+    for (const unsigned rate : {44100u, 48000u})
+        for (const unsigned frames : {128u, 256u, 512u})
+        {
+            auto prepared = ProjectTimeline::prepare(project, rate, 137);
+            CHECK(prepared.timeline && prepared.timeline->setLoop(0, 3840) && prepared.timeline->start());
+            std::array<double, 20000> times;
+            for (auto& time : times)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                CHECK(renderTimeline(*prepared.timeline, frames, output) == ProjectTimeline::RenderResult::ok);
+                time = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            }
+            std::sort(times.begin(), times.end());
+            std::printf("%u Hz/%u frames p50 %.3f p95 %.3f p99 %.3f max %.3f us\n",
+                rate, frames, times[9999], times[18999], times[19799], times.back());
+        }
+}
+
 }
 
 int main(int argc, char** argv)
@@ -805,6 +1009,14 @@ int main(int argc, char** argv)
         benchmark();
         return 0;
     }
+    if (argc == 2 && juce::String(argv[1]) == "--bench-arrangement")
+    {
+        arrangementBenchmark();
+        return 0;
+    }
+    arrangementTiming();
+    arrangementExactBoundary();
+    arrangementErrors();
     gesturesAndValidation();
     linkedAndIndependent();
     recordedTake();

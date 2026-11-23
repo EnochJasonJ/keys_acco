@@ -75,6 +75,7 @@ if(KEYS_BUILD_MIDI_EDIT_TESTS)
     enable_testing()
     find_package(Threads REQUIRED)
     add_executable(KeysMidiEditTests
+        src/editing/ProjectTimeline.cpp
         src/editing/MidiRevisionPlayer.cpp
         src/project/MidiEditService.cpp
         src/project/TakeCommitter.cpp

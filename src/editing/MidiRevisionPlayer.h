@@ -18,9 +18,10 @@ public:
 
 private:
     friend class MidiRevisionPlayer;
+    friend class ProjectTimeline;
     struct NoteEvent
     {
-        std::uint32_t tick, id;
+        std::uint32_t tick, id, onset;
         std::uint8_t channel, pitch, velocity;
     };
     project::InstanceId instance {};

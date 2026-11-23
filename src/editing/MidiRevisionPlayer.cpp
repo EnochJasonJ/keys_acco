@@ -40,10 +40,10 @@ std::unique_ptr<PreparedMidiClip> PreparedMidiClip::prepare(const ProjectDocumen
         const auto channel = static_cast<std::uint8_t>(note.channel);
         const auto pitch = static_cast<std::uint8_t>(note.pitch);
         const auto onset = static_cast<std::uint32_t>(std::max(origin, static_cast<std::uint64_t>(note.tick)) - origin);
-        prepared->events.push_back({onset, note.id, channel, pitch, static_cast<std::uint8_t>(note.velocity)});
+        prepared->events.push_back({onset, note.id, onset, channel, pitch, static_cast<std::uint8_t>(note.velocity)});
         // The source release at the loop end also handles notes crossing the trim.
         if (release < end)
-            prepared->events.push_back({static_cast<std::uint32_t>(release - origin), note.id, channel, pitch, 0});
+            prepared->events.push_back({static_cast<std::uint32_t>(release - origin), note.id, onset, channel, pitch, 0});
     }
 
     std::sort(noteIds.begin(), noteIds.end());
