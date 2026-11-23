@@ -173,6 +173,9 @@ if(KEYS_PLUGIN_HOSTING AND APPLE)
 
     target_sources(MidiArranger PRIVATE src/plugins/PluginRegistry.cpp src/plugins/ScannerProcess.cpp
         src/plugins/PluginLifecycle.cpp)
+    if(KEYS_WEB_UI)
+        target_sources(MidiArranger PRIVATE src/CompositionHosted.cpp)
+    endif()
     target_compile_definitions(MidiArranger PRIVATE KEYS_PLUGIN_HOSTING=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=1)
     find_library(KEYS_CORE_AUDIO_KIT CoreAudioKit REQUIRED)
     target_link_libraries(MidiArranger PRIVATE juce::juce_audio_processors "${KEYS_CORE_AUDIO_KIT}")

@@ -29,7 +29,13 @@ public:
         setWhileLocked(preview, next);
     }
 
-    unsigned sampleRate() const noexcept { return rate.load(std::memory_order_acquire); }
+    struct Configuration { unsigned rate, frames; };
+    Configuration configuration() const noexcept
+    {
+        const auto value = config.load(std::memory_order_acquire);
+        return {static_cast<unsigned>(value >> 32), static_cast<unsigned>(value)};
+    }
+    unsigned sampleRate() const noexcept { return configuration().rate; }
 
     void audioDeviceAboutToStart(juce::AudioIODevice* next) override
     {
@@ -46,7 +52,9 @@ public:
                 preview->audioDeviceStopped();
         }
         previewInterrupted = false;
-        rate.store(device ? static_cast<unsigned>(std::lround(deviceRate)) : 0u, std::memory_order_release);
+        const auto value = device ? (static_cast<std::uint64_t>(std::lround(deviceRate)) << 32)
+            | static_cast<unsigned>(device->getCurrentBufferSizeSamples()) : 0;
+        config.store(value, std::memory_order_release);
     }
 
     void audioDeviceStopped() override
@@ -56,7 +64,7 @@ public:
         if (preview)
             preview->audioDeviceStopped();
         device = nullptr;
-        rate.store(0, std::memory_order_release);
+        config.store(0, std::memory_order_release);
     }
 
     void audioDeviceIOCallbackWithContext(const float* const* inputs, int numInputs, float* const* outputs,
@@ -103,8 +111,8 @@ private:
     juce::AudioIODevice* device = nullptr;
     juce::AudioIODeviceCallback* arranger = nullptr;
     juce::AudioIODeviceCallback* preview = nullptr;
-    static_assert(std::atomic<unsigned>::is_always_lock_free);
-    std::atomic<unsigned> rate {0};
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::atomic<std::uint64_t> config {0};
     bool previewInterrupted = false;
 };
 }

@@ -42,6 +42,8 @@ struct PluginSlot
     juce::String format, identifier, version;
     PluginStateId state {};
     bool bypass = false;
+    juce::String name, vendor;
+    bool previewDrums = false;
 };
 
 struct PluginState

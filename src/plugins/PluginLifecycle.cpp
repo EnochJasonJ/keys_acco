@@ -15,6 +15,7 @@ PreparedPlugin::PreparedPlugin(std::unique_ptr<juce::AudioPluginInstance> proces
         throw std::invalid_argument("Invalid plugin device configuration");
     try
     {
+        instance->setRateAndBufferSizeDetails(rate, frames);
         instance->prepareToPlay(rate, frames);
     }
     catch (...)
@@ -27,7 +28,8 @@ PreparedPlugin::PreparedPlugin(std::unique_ptr<juce::AudioPluginInstance> proces
 PreparedPlugin::~PreparedPlugin()
 {
     jassert(juce::MessageManager::existsAndIsCurrentThread());
-    instance->releaseResources();
+    try { instance->releaseResources(); }
+    catch (...) { jassertfalse; }
 }
 
 PluginLoadResult prepareCreatedPlugin(std::unique_ptr<juce::AudioPluginInstance> instance,
@@ -66,12 +68,50 @@ void loadPlugin(PluginLoadRequest request, std::function<void(PluginLoadResult)>
         completion({PluginLoadStatus::preparationFailed, "Invalid plugin device configuration", {}});
         return;
     }
+    if (request.instrumentOnly && !request.installed->isInstrument)
+    {
+        completion({PluginLoadStatus::preparationFailed, "Select a software instrument", {}});
+        return;
+    }
     auto manager = std::make_shared<juce::AudioPluginFormatManager>();
     juce::addDefaultFormatsToManager(*manager);
-    manager->createPluginInstanceAsync(*request.installed, rate, frames,
-        [manager, rate, frames, completion = std::move(completion)]
+    const auto description = *request.installed;
+    manager->createPluginInstanceAsync(description, rate, frames,
+        [manager, rate, frames, request = std::move(request), completion = std::move(completion)]
         (std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& error)
         {
+            if (instance && request.instrumentOnly)
+            {
+                try
+                {
+                    if (!request.state.isEmpty())
+                        instance->setStateInformation(request.state.getData(), static_cast<int>(request.state.getSize()));
+                    auto layout = instance->getBusesLayout();
+                    for (auto& bus : layout.inputBuses) bus = juce::AudioChannelSet::disabled();
+                    for (auto& bus : layout.outputBuses) bus = juce::AudioChannelSet::disabled();
+                    bool compatible = false;
+                    if (instance->acceptsMidi() && !layout.outputBuses.isEmpty())
+                        for (const auto& channels : {juce::AudioChannelSet::stereo(), juce::AudioChannelSet::mono()})
+                        {
+                            layout.outputBuses.set(0, channels);
+                            if (instance->setBusesLayout(layout))
+                            {
+                                compatible = true;
+                                break;
+                            }
+                        }
+                    if (!compatible)
+                    {
+                        completion({PluginLoadStatus::preparationFailed, "Instrument requires an unsupported MIDI or bus layout", {}});
+                        return;
+                    }
+                }
+                catch (...)
+                {
+                    completion({PluginLoadStatus::preparationFailed, "Instrument state or layout could not be restored", {}});
+                    return;
+                }
+            }
             completion(prepareCreatedPlugin(std::move(instance), error, rate, frames, manager));
         });
 }

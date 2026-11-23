@@ -76,6 +76,16 @@ juce::var PluginRegistry::status() const
         {"revision", revision}, {"items", displayItems}, {"failures", failures}});
 }
 
+juce::String PluginRegistry::descriptionFor(const juce::String& format, const juce::String& id) const
+{
+    const std::scoped_lock guard(mutex);
+    for (const auto& plugin : plugins)
+        if (plugin["format"].toString() == format && plugin["id"].toString() == id
+            && static_cast<bool>(plugin["instrument"]))
+            return plugin["description"].toString();
+    return {};
+}
+
 void PluginRegistry::run(std::stop_token stop)
 {
     using namespace std::chrono_literals;

@@ -84,12 +84,18 @@ Composition::~Composition()
     alive.reset();
     chooser.reset();
     if (preview)
-        audio.setPreview(nullptr);
+        stop();
+#if KEYS_PLUGIN_HOSTING
+    retireInstrument();
+#endif
 }
 
 void Composition::replace(ProjectDocument next, juce::File file)
 {
     stop();
+#if KEYS_PLUGIN_HOSTING
+    retireInstrument();
+#endif
     document = std::move(next);
     service = std::make_unique<MidiEditService>(document);
     path = std::move(file);
@@ -111,6 +117,9 @@ void Composition::replace(ProjectDocument next, juce::File file)
     quitRequest.markClean();
     fileError.clear();
     changed();
+#if KEYS_PLUGIN_HOSTING
+    restoreSelectedInstrument();
+#endif
 }
 
 void Composition::newProject()
@@ -135,6 +144,10 @@ Result Composition::openFrom(const juce::File& file)
 
 Result Composition::saveTo(const juce::File& file)
 {
+#if KEYS_PLUGIN_HOSTING
+    if (const auto captured = captureInstrumentState(); captured.failed())
+        return captured;
+#endif
     const auto result = saveProject(file, document);
     if (result.wasOk())
     {
@@ -150,6 +163,10 @@ void Composition::requestQuit(juce::Component& parent, std::function<void(bool)>
 {
     using Action = ProjectQuit::Action;
     using Choice = ProjectQuit::Choice;
+#if KEYS_PLUGIN_HOSTING
+    if (const auto captured = captureInstrumentState(); captured.failed())
+        quitRequest.modified();
+#endif
     const auto action = quitRequest.request(choosing);
     if (action == Action::quit)
     {
@@ -256,10 +273,17 @@ Result Composition::createTrack(const var& value)
     const auto supplied = value["name"].toString().trim().substring(0, 64);
     track.name = supplied.isEmpty() ? (kind == "drums" ? "Drums" : "Bass") : supplied;
     track.output = document.master;
+#if KEYS_PLUGIN_HOSTING
+    if (const auto captured = captureInstrumentState(); captured.failed())
+        return captured;
+#endif
     const auto added = engine::TrackEdits::create(document, std::move(track), document.tracks.size());
     if (added.result.wasOk())
     {
         stop();
+#if KEYS_PLUGIN_HOSTING
+        retireInstrument();
+#endif
         selectedTrack = added.id;
         selectedClip = {};
         quitRequest.modified();
@@ -319,7 +343,8 @@ Result Composition::play()
     const auto* instance = document.clips.find(selectedClip);
     if (!track || !instance || !service->view(selectedClip))
         return Result::fail("Select an editable MIDI clip");
-    if (track->instrument != Instrument::bass && track->instrument != Instrument::drums)
+    if (track->instrument != Instrument::bass && track->instrument != Instrument::drums
+        && track->instrument != Instrument::plugin)
         return Result::fail("This preview supports the built-in Bass and Drums instruments");
     if (!ensureAudio())
         return Result::fail("Audio output is unavailable");
@@ -327,12 +352,36 @@ Result Composition::play()
     if (rate == 0)
         return Result::fail("Audio output is unavailable");
     stop();
+#if KEYS_PLUGIN_HOSTING
+    if (instrumentLoading)
+        return Result::fail("Instrument is still loading");
+    const auto config = audio.configuration();
+    if (track->instrumentSlot && !track->instrumentSlot->bypass && hosted && hostedTrack == track->id
+        && (!hosted->matches(config.rate, config.frames) || !hosted->layoutMatches() || hosted->playbackFailed()))
+    {
+        const auto captured = captureInstrumentState();
+        if (captured.failed())
+            return captured;
+        const auto result = loadInstrument(track->instrumentSlot->format, track->instrumentSlot->identifier, true);
+        return result.failed() ? result : Result::fail("Preparing instrument for the current device. Press Play when ready.");
+    }
+#endif
     auto candidate = std::make_unique<CompositionPreview>(legacy, selectedTrack, selectedClip,
         rate, static_cast<unsigned>(legacy.bpm()), instance->length, instance->loop);
+#if KEYS_PLUGIN_HOSTING
+    const bool useHosted = track->instrumentSlot && !track->instrumentSlot->bypass && hosted && hostedTrack == track->id;
+    if (useHosted)
+        candidate->useHostedInstrument(*hosted, track->mixer.mute ? 0.0f : static_cast<float>(track->mixer.gain * 0.5));
+#endif
     String error;
-    if (!candidate->prepare(document, selectedClip, track->instrument, error))
+    const auto instrument = track->instrumentSlot && track->instrumentSlot->previewDrums
+        ? Instrument::drums : track->instrument;
+    if (!candidate->prepare(document, selectedClip, instrument, error))
         return Result::fail(error.isNotEmpty() ? error : "Could not prepare preview");
     preview = std::move(candidate);
+#if KEYS_PLUGIN_HOSTING
+    previewUsesHosted = useHosted;
+#endif
     audio.setPreview(preview.get());
     if (!preview->playing())
     {
@@ -351,6 +400,15 @@ void Composition::stop()
         return;
     audio.setPreview(nullptr);
     preview.reset();
+#if KEYS_PLUGIN_HOSTING
+    if (previewUsesHosted && hosted)
+    {
+        hosted->flushAfterDetach();
+        if (hosted->playbackFailed())
+            instrumentError = "Instrument processing failed. Stop and reload the instrument.";
+    }
+    previewUsesHosted = false;
+#endif
     lastPosition = 0;
     cachedState = juce::var{};
     publish(compositionPlayEvent, object({{"version", 1}, {"playing", false}, {"tick", 0}}));
@@ -363,6 +421,10 @@ void Composition::tick()
     if (!preview->playing() || legacy.isPlaying() || legacy.recording.load(std::memory_order_relaxed) != 0)
     {
         stop();
+#if KEYS_PLUGIN_HOSTING
+        if (instrumentError.isNotEmpty())
+            changed();
+#endif
         return;
     }
     preview->reclaim();
@@ -419,6 +481,9 @@ var Composition::state() const
         {"dirty", quitRequest.hasChanges()}, {"busy", choosing}, {"fileError", fileError}, {"tracks", tracks}, {"clips", clips},
         {"track", num(selectedTrack)}, {"clip", clip}, {"clipboard", clipboard.has_value()},
         {"canUndo", service->canUndo()}, {"canRedo", service->canRedo()}, {"playing", preview && preview->playing()}});
+#if KEYS_PLUGIN_HOSTING
+    cachedState.getDynamicObject()->setProperty("hostedInstrument", instrumentState());
+#endif
     return cachedState;
 }
 
@@ -555,8 +620,39 @@ var Composition::request(const var& value)
     }
 
     auto result = Result::ok();
+#if KEYS_PLUGIN_HOSTING
+    if (action == "loadInstrument")
+    {
+        if (id<TrackId>(value["track"]) != selectedTrack || !value["format"].isString()
+            || !value["identifier"].isString())
+            return reply("Select the target MIDI track again");
+        return reply(loadInstrument(value["format"].toString(), value["identifier"].toString(), false).getErrorMessage());
+    }
+    if (action == "instrumentEditor")
+        return reply(showInstrumentEditor().getErrorMessage());
+    if (action == "instrumentBypass")
+    {
+        if (preview || instrumentLoading || legacy.isPlaying() || legacy.recording.load(std::memory_order_acquire))
+            return reply("Stop playback and wait for the instrument before changing preview");
+        auto track = std::find_if(document.tracks.begin(), document.tracks.end(),
+            [this](const auto& item) { return item.id == selectedTrack; });
+        if (track == document.tracks.end() || !track->instrumentSlot || !value["bypass"].isBool())
+            return reply("Select a hosted track");
+        track->instrumentSlot->bypass = static_cast<bool>(value["bypass"]);
+        quitRequest.modified();
+        changed();
+        if (!track->instrumentSlot->bypass && !hosted)
+            restoreSelectedInstrument();
+        return reply();
+    }
+#endif
     if (action == "new" || action == "open")
     {
+#if KEYS_PLUGIN_HOSTING
+        if (!static_cast<bool>(value["discard"]))
+            if (const auto captured = captureInstrumentState(); captured.failed())
+                return reply(captured.getErrorMessage());
+#endif
         if (quitRequest.hasChanges() && (!value["discard"].isBool() || !static_cast<bool>(value["discard"])))
             return reply("Save or discard this project's changes first");
         if (action == "new")
@@ -580,9 +676,22 @@ var Composition::request(const var& value)
                 [&](const Placement& item) { return item.track == trackId && item.instance == instanceId; }))))
             return reply("The track or MIDI clip is unavailable");
         stop();
+#if KEYS_PLUGIN_HOSTING
+        const bool changingTrack = selectedTrack != trackId;
+        if (changingTrack)
+        {
+            if (const auto captured = captureInstrumentState(); captured.failed())
+                return reply(captured.getErrorMessage());
+            retireInstrument();
+        }
+#endif
         selectedTrack = trackId;
         selectedClip = instanceId;
         changed();
+#if KEYS_PLUGIN_HOSTING
+        if (changingTrack)
+            restoreSelectedInstrument();
+#endif
     }
     else if (action == "play")
         result = play();

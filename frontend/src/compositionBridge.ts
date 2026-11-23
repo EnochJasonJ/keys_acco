@@ -7,6 +7,8 @@ export type CompositionState = {
   version: 1; epoch: number; revision: number; title: string; dirty: boolean; busy: boolean; fileError: string;
   tracks: { id: number; name: string; instrument: string }[];
   clips: { id: number; placement: number; start: number; name: string; linked: boolean }[];
+  hostedInstrument?: { loading: boolean; ready: boolean; error: string; name: string; vendor: string;
+    format: string; bypass: boolean; fallback: string };
   track: number; clip: MidiClip | null; clipboard: boolean; canUndo: boolean; canRedo: boolean; playing: boolean;
 };
 export type Action =
@@ -19,7 +21,9 @@ export type Action =
   | { action: 'adjust'; ids: number[]; start: number; end: number; pitch: number; velocity?: number }
   | { action: 'copy' | 'cut' | 'delete' | 'quantize' | 'duplicate'; ids: number[]; grid?: number }
   | { action: 'paste'; tick: number }
-  | { action: 'independent' };
+  | { action: 'independent' | 'instrumentEditor' }
+  | { action: 'loadInstrument'; track: number; format: string; identifier: string }
+  | { action: 'instrumentBypass'; bypass: boolean };
 
 const native = getNativeFunction('keysRequest');
 const stateEvent = 'keys.composition.v1';

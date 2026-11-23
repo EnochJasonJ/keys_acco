@@ -297,6 +297,12 @@ public:
         showWorkspace(true);
 
 #if KEYS_WEB_UI
+#if KEYS_PLUGIN_HOSTING
+        composition.setPluginLookup([this](const auto& format, const auto& identifier)
+        {
+            return plugins().descriptionFor(format, identifier);
+        });
+#endif
         composition.setStyleAssignment([this](const auto& request, const auto* clip, const auto* revision)
         {
             return assignmentRequest(request, clip, revision);
@@ -701,6 +707,21 @@ private:
         return true;
     }
 
+#if KEYS_PLUGIN_HOSTING
+    keys::plugins::PluginRegistry& plugins()
+    {
+        if (!pluginRegistry)
+        {
+            const auto helper = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
+                .getParentDirectory().getSiblingFile("Helpers").getChildFile("KeysPluginScanner");
+            const auto cache = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                .getChildFile("Keys").getChildFile("PluginCatalog-v1.json");
+            pluginRegistry = std::make_unique<keys::plugins::PluginRegistry>(helper, cache);
+        }
+        return *pluginRegistry;
+    }
+#endif
+
     juce::var handleWebRequest(const juce::var& request, keys::WebTransport& browser)
     {
         if (&browser != webTransport.get())
@@ -713,17 +734,10 @@ private:
             if (!request["version"].isInt() || static_cast<int>(request["version"]) != keys::plugins::protocolVersion
                 || (action != "status" && action != "scan"))
                 return keys::transportResult(false, "Invalid plugin browser request");
-            if (!pluginRegistry)
-            {
-                const auto helper = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
-                    .getParentDirectory().getSiblingFile("Helpers").getChildFile("KeysPluginScanner");
-                const auto cache = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                    .getChildFile("Keys").getChildFile("PluginCatalog-v1.json");
-                pluginRegistry = std::make_unique<keys::plugins::PluginRegistry>(helper, cache);
-            }
+            auto& registry = plugins();
             if (action == "scan")
-                pluginRegistry->startScan();
-            return pluginRegistry->status();
+                registry.startScan();
+            return registry.status();
 #else
             return keys::transportResult(false, "Plugin discovery is unavailable in this build");
 #endif

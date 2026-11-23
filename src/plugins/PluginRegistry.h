@@ -14,6 +14,7 @@ public:
     // Called by the message-thread owner.
     bool startScan();
     juce::var status() const;
+    juce::String descriptionFor(const juce::String& format, const juce::String& id) const;
 
 private:
     void run(std::stop_token);

@@ -15,6 +15,8 @@ struct PluginLoadRequest
     std::optional<juce::PluginDescription> installed;
     double sampleRate = 0;
     int maximumFrames = 0;
+    bool instrumentOnly = false;
+    juce::MemoryBlock state;
 };
 
 enum class PluginLoadStatus { missing, creationFailed, preparationFailed, prepared };

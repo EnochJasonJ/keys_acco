@@ -1,0 +1,143 @@
+#pragma once
+
+#include "PluginLifecycle.h"
+#include "editing/MidiRevisionPlayer.h"
+#include <array>
+
+namespace keys::plugins
+{
+// The Composition owner keeps this alive until DeviceRender has detached preview.
+// Only the attached preview may process it. After detach, control may flush it.
+class HostedInstrument
+{
+public:
+    HostedInstrument(std::unique_ptr<PreparedPlugin> prepared, unsigned rate, unsigned frames)
+        : lease(std::move(prepared)), sampleRate(rate), capacity(frames),
+          channels(lease->processor().getTotalNumOutputChannels()), scratch(channels, static_cast<int>(frames))
+    {
+        // Each accepted note contributes at most an attack and one eventual release.
+        // Source cleanup also reserves up to 16 short channel messages per boundary
+        // with active notes. JUCE stores a six-byte header per message.
+        midi.ensureSize(64 * 1024);
+    }
+
+    juce::AudioPluginInstance& processor() noexcept { return lease->processor(); }
+    bool matches(unsigned rate, unsigned frames) const noexcept { return rate == sampleRate && frames == capacity; }
+    unsigned maximumFrames() const noexcept { return capacity; }
+
+    bool render(float* left, float* right, int frames, const editing::MidiBlock& block, float gain) noexcept
+    {
+        if (frames <= 0 || static_cast<unsigned>(frames) > capacity)
+            return false;
+        midi.clear();
+        if (block.overflow)
+        {
+            releaseNotes(0);
+        }
+        else
+        {
+            for (const auto& timed : block.events())
+            {
+                const auto& event = timed.event;
+                const auto frame = static_cast<int>(timed.frame);
+                if (event.kind == engine::EventKind::replaceClip)
+                {
+                    releaseNotes(frame);
+                    generation = event.generation;
+                    continue;
+                }
+                if (generation == 0 || event.generation != generation
+                    || event.channel < 1 || event.channel > 16 || event.pitch > 127)
+                    continue;
+                auto& count = held[event.channel - 1][event.pitch];
+                if (event.kind == engine::EventKind::clipOn && event.velocity > 0)
+                {
+                    if (count == 0)
+                        midi.addEvent(juce::MidiMessage::noteOn(event.channel, event.pitch, event.velocity), frame);
+                    ++count;
+                    ++heldCount;
+                }
+                else if (event.kind == engine::EventKind::clipOff && count != 0)
+                {
+                    --heldCount;
+                    if (--count == 0)
+                        midi.addEvent(juce::MidiMessage::noteOff(event.channel, event.pitch), frame);
+                }
+            }
+        }
+
+        if (!process(frames))
+            return false;
+        for (int i = 0; i < frames; ++i)
+        {
+            if (left) left[i] = scratch.getSample(0, i) * gain;
+            if (right) right[i] = scratch.getSample(channels - 1, i) * gain;
+        }
+        return !block.overflow;
+    }
+
+    void flushAfterDetach() noexcept
+    {
+        midi.clear();
+        releaseNotes(0);
+        // A detached one-frame flush delivers cleanup even when the device stopped.
+        // Reset outside the device callback discards tails and vendor voice state.
+        if (!failed)
+            process(1);
+        try { processor().reset(); }
+        catch (...) { failed = true; }
+        generation = 0;
+    }
+
+    bool playbackFailed() const noexcept { return failed; }
+    bool layoutMatches() noexcept
+    {
+        return processor().getTotalNumInputChannels() == 0 && processor().getTotalNumOutputChannels() == channels;
+    }
+
+private:
+    void releaseNotes(int frame) noexcept
+    {
+        if (heldCount == 0)
+            return;
+        heldCount = 0;
+        for (int channel = 1; channel <= 16; ++channel)
+        {
+            bool hadNotes = false;
+            for (int pitch = 0; pitch < 128; ++pitch)
+            {
+                auto& count = held[channel - 1][pitch];
+                if (count == 0)
+                    continue;
+                hadNotes = true;
+                count = 0;
+                midi.addEvent(juce::MidiMessage::noteOff(channel, pitch), frame);
+            }
+            if (hadNotes)
+                midi.addEvent(juce::MidiMessage::allNotesOff(channel), frame);
+        }
+    }
+
+    bool process(int frames) noexcept
+    {
+        if (failed)
+            return false;
+        scratch.clear(0, frames);
+        // The pinned JUCE AudioBuffer uses inline pointer storage for mono/stereo views.
+        juce::AudioBuffer<float> view(scratch.getArrayOfWritePointers(), channels, frames);
+        try { processor().processBlock(view, midi); }
+        catch (...) { failed = true; }
+        return !failed;
+    }
+
+    std::unique_ptr<PreparedPlugin> lease;
+    const unsigned sampleRate, capacity;
+    const int channels;
+    juce::AudioBuffer<float> scratch;
+    juce::MidiBuffer midi;
+    std::array<std::array<std::uint32_t, 128>, 16> held {};
+    std::uint64_t heldCount = 0;
+    std::uint64_t generation = 0;
+    bool failed = false;
+};
+}

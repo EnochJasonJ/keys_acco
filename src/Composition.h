@@ -29,6 +29,10 @@ public:
     using StyleAssignment = std::function<juce::var(const juce::var&, const project::ClipInstance*,
                                                    const project::ClipRevision*)>;
     void setStyleAssignment(StyleAssignment callback) { assignStyle = std::move(callback); }
+#if KEYS_PLUGIN_HOSTING
+    using PluginLookup = std::function<juce::String(const juce::String&, const juce::String&)>;
+    void setPluginLookup(PluginLookup lookup) { pluginLookup = std::move(lookup); }
+#endif
     juce::Result openFrom(const juce::File& file);
     juce::Result saveTo(const juce::File& file);
 
@@ -44,6 +48,22 @@ private:
     juce::var edit(const juce::var& value, const juce::String& action);
     void changed(bool refreshPreview = false);
     juce::var reply(const juce::String& error = {}, bool conflict = false) const;
+
+#if KEYS_PLUGIN_HOSTING
+    juce::Result loadInstrument(const juce::String& format, const juce::String& identifier, bool restore);
+    juce::Result captureInstrumentState();
+    juce::Result showInstrumentEditor();
+    void retireInstrument();
+    void restoreSelectedInstrument();
+    juce::var instrumentState() const;
+    PluginLookup pluginLookup;
+    std::unique_ptr<plugins::HostedInstrument> hosted;
+    std::unique_ptr<juce::DocumentWindow> pluginEditor;
+    project::TrackId hostedTrack {};
+    std::uint64_t loadGeneration = 0;
+    bool instrumentLoading = false, previewUsesHosted = false;
+    juce::String instrumentError;
+#endif
 
     DeviceRender& audio;
     ProjectQuit quitRequest;

@@ -3,6 +3,7 @@ import { arrangerAssignment, compositionRequest, subscribeComposition, subscribe
 import type { AssignmentStatus, Action, ClipTarget, CompositionState } from './compositionBridge';
 import { PianoEditor } from './PianoEditor';
 import { Icon } from './Icon';
+import { PluginBrowser } from './PluginBrowser';
 import './composition.css';
 
 const arrangerSections = ['Main A', 'Main B', 'Intro', 'Fill', 'Ending', 'Main C', 'Break'];
@@ -21,6 +22,7 @@ export function CompositionView({ close }: { close: () => void }) {
   const [selected, setSelected] = useState(new Set<number>());
   const [instrument, setInstrument] = useState<'bass' | 'drums'>('bass');
   const [bars, setBars] = useState(2);
+  const [pickingInstrument, setPickingInstrument] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [discard, setDiscard] = useState<'new' | 'open'>();
   const [submitting, setSubmitting] = useState(false);
@@ -143,7 +145,7 @@ export function CompositionView({ close }: { close: () => void }) {
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (offered || event.defaultPrevented || event.isComposing || shortcut(event.target)) return;
+      if (pickingInstrument || offered || event.defaultPrevented || event.isComposing || shortcut(event.target)) return;
       const meta = event.metaKey || event.ctrlKey;
       const key = event.key.toLowerCase();
       let action: Action | undefined;
@@ -169,6 +171,13 @@ export function CompositionView({ close }: { close: () => void }) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   });
+
+  const hosted = state?.hostedInstrument;
+  if (pickingInstrument && state) return <PluginBrowser close={() => setPickingInstrument(false)}
+    selectInstrument={plugin => {
+      setPickingInstrument(false);
+      void send({ action: 'loadInstrument', track: state.track, format: plugin.format, identifier: plugin.id });
+    }} />;
 
   return <main className="composition">
     <header className="comp-top">
@@ -218,6 +227,21 @@ export function CompositionView({ close }: { close: () => void }) {
             <Icon name={track.instrument === 'Drums' ? 'drums' : 'bass'} /> <span>{track.name}</span>
           </button>)}
         </div>
+        {hosted && !!state?.track && <div className="comp-clip-links">
+          <button disabled={disabled || playing || hosted.loading} onClick={() => setPickingInstrument(true)}>Instrument</button>
+          {hosted.loading && <span role="status">Loading instrument…</span>}
+          {hosted.name && <span>{hosted.name} · {hosted.format}</span>}
+          {hosted.error && <span role="alert">{hosted.error}</span>}
+          {hosted.ready && <button disabled={disabled || hosted.loading}
+            onClick={() => void send({ action: 'instrumentEditor' })}>Open editor</button>}
+          {hosted.name && !hosted.loading && <button disabled={disabled || playing}
+            onClick={() => void send({ action: 'instrumentBypass', bypass: !hosted.bypass })}>
+            {hosted.bypass ? 'Use hosted instrument' : `Use built-in ${hosted.fallback}`}
+          </button>}
+          {hosted.name && !hosted.loading && (!hosted.ready || hosted.bypass) && <span role="status">
+            Preview uses built-in {hosted.fallback}
+          </span>}
+        </div>}
         <h3>Clips</h3>
         <div className="comp-add">
           <select aria-label="Clip length" value={bars} onChange={event => setBars(Number(event.target.value))}>

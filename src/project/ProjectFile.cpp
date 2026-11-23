@@ -57,7 +57,8 @@ var encodeMixer(const Mixer& mixer)
 var encodePlugin(const PluginSlot& slot)
 {
     return object({ {"id", number(slot.id)}, {"format", slot.format}, {"identifier", slot.identifier},
-                    {"version", slot.version}, {"state", number(slot.state)}, {"bypass", slot.bypass} });
+                    {"version", slot.version}, {"state", number(slot.state)}, {"bypass", slot.bypass},
+                    {"name", slot.name}, {"vendor", slot.vendor}, {"previewDrums", slot.previewDrums} });
 }
 
 var encodeTrack(const Track& track)
@@ -254,7 +255,10 @@ Mixer decodeMixer(const Field& mixer)
 PluginSlot decodePlugin(const Field& slot)
 {
     return { slot["id"].integer<PluginId>(), slot["format"].text(), slot["identifier"].text(),
-             slot["version"].text(), slot["state"].integer<PluginStateId>(), slot["bypass"].flag() };
+             slot["version"].text(), slot["state"].integer<PluginStateId>(), slot["bypass"].flag(),
+             slot.has("name") ? slot["name"].text() : juce::String{},
+             slot.has("vendor") ? slot["vendor"].text() : juce::String{},
+             slot.has("previewDrums") && slot["previewDrums"].flag() };
 }
 
 Track decodeTrack(const Field& field)

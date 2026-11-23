@@ -149,7 +149,7 @@ void testDocument()
     constexpr unsigned char bytes[] {0, 255, 128, 1, 17};
     project.pluginStates.push_back({PluginStateId{45}, juce::MemoryBlock(bytes, sizeof(bytes))});
     project.tracks[0].instrument = Instrument::plugin;
-    project.tracks[0].instrumentSlot = PluginSlot{PluginId{11}, "Unknown format", "unavailable", "42", PluginStateId{45}, true};
+    project.tracks[0].instrumentSlot = PluginSlot{PluginId{11}, "Unknown format", "unavailable", "42", PluginStateId{45}, true, "Offline instrument", "Fixture vendor", true};
     project.tracks[0].midiInput = "Digital keyboard";
     project.tracks[0].midiChannel = 3;
     project.tracks[1].audioInput = 3;
@@ -194,6 +194,9 @@ void testDocument()
     CHECK(loaded.tracks[0].id == bass && loaded.tracks[1].id == audio && loaded.tracks[2].id == drums);
     CHECK(loaded.tracks[0].instrumentSlot->identifier == "unavailable"
         && loaded.pluginStates[0].bytes == project.pluginStates[0].bytes);
+    CHECK(loaded.tracks[0].instrumentSlot->name == "Offline instrument"
+        && loaded.tracks[0].instrumentSlot->vendor == "Fixture vendor"
+        && loaded.tracks[0].instrumentSlot->previewDrums);
     CHECK(loaded.buses[1].mixer.pan == 0.1 && loaded.tracks[1].audioChannels == 2);
     CHECK(loaded.clips.find(midiContent)->revisions.size() == 2);
     CHECK(loaded.clips.current(midiContent)->id == second && loaded.clips.current(independent)->id == first);

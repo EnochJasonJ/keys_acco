@@ -2,6 +2,9 @@
 
 #include "Arranger.h"
 #include "editing/MidiRevisionPlayer.h"
+#if KEYS_PLUGIN_HOSTING
+#include "plugins/HostedInstrument.h"
+#endif
 
 namespace keys
 {
@@ -15,9 +18,24 @@ public:
     {
     }
 
+#if KEYS_PLUGIN_HOSTING
+    void useHostedInstrument(plugins::HostedInstrument& instrument, float gain) noexcept
+    {
+        hosted = &instrument;
+        hostedGain = gain;
+    }
+#endif
+
     bool prepare(const project::ProjectDocument& document, project::InstanceId instance,
                  project::Instrument instrument, juce::String& error)
     {
+#if KEYS_PLUGIN_HOSTING
+        if (hosted)
+        {
+            auto notes = editing::PreparedMidiClip::prepare(document, instance);
+            return player.publish(notes);
+        }
+#endif
         project::ProjectDocument render;
         render.master = project::BusId{1};
         project::Bus bus;
@@ -60,6 +78,17 @@ public:
     {
         elapsed = 0;
         tick.store(0, std::memory_order_relaxed);
+#if KEYS_PLUGIN_HOSTING
+        if (hosted)
+        {
+            const auto deviceRate = device ? static_cast<unsigned>(std::lround(device->getCurrentSampleRate())) : 0;
+            const bool valid = !hostedStarted && device && deviceRate == sampleRate
+                && hosted->matches(deviceRate, static_cast<unsigned>(device->getCurrentBufferSizeSamples()));
+            hostedStarted = true;
+            running.store(valid && player.start(), std::memory_order_release);
+            return;
+        }
+#endif
         const bool started = device && std::lround(device->getCurrentSampleRate()) == sampleRate
             && player.start() && engine.post({engine::EventKind::resume}) == engine::PostResult::accepted;
         running.store(started, std::memory_order_release);
@@ -69,6 +98,10 @@ public:
     {
         running.store(false, std::memory_order_release);
         player.stop();
+#if KEYS_PLUGIN_HOSTING
+        if (hosted)
+            return;
+#endif
         engine.requestStop();
         engine.process({nullptr, nullptr, 0}, {});
     }
@@ -93,13 +126,32 @@ public:
         // without reallocating; the player advances across the same frame sequence.
         for (int at = 0; at < frames;)
         {
-            const auto size = std::min(frames - at, static_cast<int>(engine::maxFrames));
+            auto capacity = static_cast<int>(engine::maxFrames);
+#if KEYS_PLUGIN_HOSTING
+            if (hosted)
+                capacity = static_cast<int>(hosted->maximumFrames());
+#endif
+            const auto size = std::min(frames - at, capacity);
             const auto output = [&](int channel) -> float*
             {
                 return channels > channel && outputs[channel] ? outputs[channel] + at : nullptr;
             };
             player.render(static_cast<unsigned>(size), block);
-            engine.process({output(0), output(1), static_cast<unsigned>(size)}, block.events());
+#if KEYS_PLUGIN_HOSTING
+            if (hosted)
+            {
+                if (!hosted->render(output(0), output(1), size, block, hostedGain))
+                {
+                    for (int channel = 0; channel < std::min(channels, 2); ++channel)
+                        if (auto* out = output(channel))
+                            std::fill_n(out, frames - at, 0.0f);
+                    running.store(false, std::memory_order_release);
+                    return;
+                }
+            }
+            else
+#endif
+                engine.process({output(0), output(1), static_cast<unsigned>(size)}, block.events());
             at += size;
         }
         elapsed += static_cast<unsigned>(frames);
@@ -114,6 +166,11 @@ public:
     unsigned position() const noexcept { return tick.load(std::memory_order_relaxed); }
 
 private:
+#if KEYS_PLUGIN_HOSTING
+    plugins::HostedInstrument* hosted = nullptr;
+    float hostedGain = 1.0f;
+    bool hostedStarted = false;
+#endif
     LiveControls& legacy;
     engine::AudioEngine engine;
     editing::MidiRevisionPlayer player;

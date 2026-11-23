@@ -19,7 +19,10 @@ async function getCatalog(action: 'status' | 'scan') {
   return result;
 }
 
-export function PluginBrowser({ close }: { close: () => void }) {
+export function PluginBrowser({ close, selectInstrument }: {
+  close: () => void;
+  selectInstrument?: (plugin: Plugin) => void;
+}) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [error, setError] = useState('');
   const [scanning, setScanning] = useState(false);
@@ -56,7 +59,8 @@ export function PluginBrowser({ close }: { close: () => void }) {
 
   const needle = search.trim().toLowerCase();
   const visible = (catalog?.items ?? []).filter(item =>
-    (!format || item.format === format) && (!kind || item.instrument === (kind === 'instrument'))
+    (!format || item.format === format) && (!selectInstrument || item.instrument)
+    && (!kind || item.instrument === (kind === 'instrument'))
     && `${item.name} ${item.vendor}`.toLowerCase().includes(needle));
   const progress = catalog?.running
     ? (catalog.total ? `Scanning ${catalog.completed} of ${catalog.total}` : 'Finding installed plugins…')
@@ -64,8 +68,8 @@ export function PluginBrowser({ close }: { close: () => void }) {
 
   return <main className="plugin-browser">
     <header>
-      <button onClick={close}>Back to Arranger</button>
-      <h2>Plugin Browser</h2>
+      <button onClick={close}>{selectInstrument ? 'Back to MIDI Project' : 'Back to Arranger'}</button>
+      <h2>{selectInstrument ? 'Instrument Browser' : 'Plugin Browser'}</h2>
       <button disabled={!catalog || catalog.running} onClick={() => void scan()}>{catalog?.cached ? 'Rescan' : 'Scan plugins'}</button>
     </header>
     <div className="plugin-filters">
@@ -74,9 +78,9 @@ export function PluginBrowser({ close }: { close: () => void }) {
       <select aria-label="Plugin format" value={format} onChange={event => setFormat(event.target.value)}>
         <option value="">All formats</option><option>VST3</option><option>AU</option>
       </select>
-      <select aria-label="Plugin type" value={kind} onChange={event => setKind(event.target.value)}>
+      {!selectInstrument && <select aria-label="Plugin type" value={kind} onChange={event => setKind(event.target.value)}>
         <option value="">All types</option><option value="instrument">Instruments</option><option value="effect">Effects</option>
-      </select>
+      </select>}
     </div>
     <p role="status" title={catalog?.candidate}>{progress}</p>
     {(error || catalog?.cacheError) && <p role="alert">{error || catalog?.cacheError}</p>}
@@ -88,7 +92,7 @@ export function PluginBrowser({ close }: { close: () => void }) {
     {visible.length ? <table>
       <thead><tr><th scope="col">Name</th><th scope="col">Vendor</th><th scope="col">Format</th><th scope="col">Type</th></tr></thead>
       <tbody>{visible.map(item => <tr key={`${item.format}:${item.id}`} title={item.location}>
-        <td>{item.name}</td><td>{item.vendor || 'Unknown'}</td><td>{item.format}</td>
+        <td>{selectInstrument ? <button onClick={() => selectInstrument(item)}>{item.name}</button> : item.name}</td><td>{item.vendor || 'Unknown'}</td><td>{item.format}</td>
         <td>{item.instrument ? 'Instrument' : 'Effect'}</td>
       </tr>)}</tbody>
     </table> : catalog && !catalog.running && <p>{catalog.items.length ? 'No plugins match the filters.' : 'No plugins in the catalogue.'}</p>}
