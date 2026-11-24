@@ -43,20 +43,40 @@ void StyleInstrumentOwner::detach()
     renderer.reset();
 }
 
-void StyleInstrumentOwner::refresh()
+void StyleInstrumentOwner::refresh(const StyleTimeline* previous, PartId replaced)
 {
     detach();
     ++generation;
+    auto oldSlots = std::move(slots);
     slots.clear();
     config = device.configuration();
     planRejected = false;
     live.waitForArrangerParts.store(optedIn && style.parts.enhanced(), std::memory_order_release);
-    if (!optedIn)
-        return;
-    for (const auto& section : style.parts.sections)
-        for (const auto& part : section)
+    const auto preset = [](const StyleTimeline& data, PartId id) -> std::span<const std::uint8_t>
+    {
+        const auto entry = std::find_if(data.parts.states.begin(), data.parts.states.end(),
+            [id](const auto& value) { return id == value.id; });
+        return entry == data.parts.states.end() ? std::span<const std::uint8_t>{} : std::span(entry->bytes);
+    };
+    for (unsigned section = 0; section < sectionCount; ++section)
+        for (const auto& part : style.parts.sections[section])
             if (part.instrument == PartInstrument::hosted)
             {
+                if (previous && part.id != replaced)
+                {
+                    auto old = oldSlots.find(part.id);
+                    const auto& entries = previous->parts.sections[section];
+                    const auto prior = std::find_if(entries.begin(), entries.end(),
+                        [&](const auto& entry) { return entry.id == part.id; });
+                    if (old != oldSlots.end() && prior != entries.end() && old->second.instrument
+                        && old->second.device == config && prior->format == part.format
+                        && prior->identifier == part.identifier && prior->bypass == part.bypass
+                        && std::ranges::equal(preset(*previous, part.id), preset(style, part.id)))
+                    {
+                        slots.insert(oldSlots.extract(old));
+                        continue;
+                    }
+                }
                 auto& slot = slots[part.id];
                 if (part.bypass)
                     slot.state = "bypassed";
@@ -88,11 +108,28 @@ void StyleInstrumentOwner::setEnabled(bool enabled)
             slot.retire();
             slot.state = "pending";
         }
-        if (slot.state == "unavailable" || slot.state == "failed")
+        if (slot.state == "unavailable" || slot.state == "failed" || slot.state == "incompatible")
             slot.state = "pending";
         if (slot.state == "pending")
             slot.error.clear();
     }
+}
+
+juce::Result StyleInstrumentOwner::retry(PartId id)
+{
+    const auto found = slots.find(id);
+    if (found == slots.end())
+        return juce::Result::fail("This instrument is no longer in the style");
+    auto& slot = found->second;
+    if (slot.state != "unavailable" && slot.state != "incompatible" && slot.state != "failed"
+        && !(renderer && renderer->failed(id)))
+        return juce::Result::fail("This instrument does not need a retry");
+    detach();
+    slot.retire();
+    slot.state = "pending";
+    slot.error.clear();
+    planRejected = false;
+    return juce::Result::ok();
 }
 
 int StyleInstrumentOwner::pending() const
@@ -103,7 +140,7 @@ int StyleInstrumentOwner::pending() const
 
 void StyleInstrumentOwner::service()
 {
-    if (!optedIn || !style.parts.enhanced() || live.isPlaying() || live.recording.load(std::memory_order_acquire))
+    if (!optedIn || live.isPlaying() || live.recording.load(std::memory_order_acquire))
         return;
     if (config != device.configuration())
     {
@@ -183,7 +220,7 @@ void StyleInstrumentOwner::service()
                     const auto channels = processor.getTotalNumOutputChannels();
                     if (processor.producesMidi() || processor.getTotalNumInputChannels() != 0 || (channels != 1 && channels != 2))
                     {
-                        destination.state = "failed";
+                        destination.state = "incompatible";
                         destination.error = "Unsupported instrument layout or MIDI output";
                         return;
                     }
@@ -192,6 +229,7 @@ void StyleInstrumentOwner::service()
                         destination.instrument = std::make_unique<plugins::HostedInstrument>(
                             std::move(result.lease), preparedDevice.rate, capacity);
                         destination.instrument->processor().addListener(&destination);
+                        destination.device = preparedDevice;
                         destination.state = "ready";
                         destination.reprepareState.reset();
                     }

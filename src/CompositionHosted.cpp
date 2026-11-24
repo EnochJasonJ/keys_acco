@@ -85,13 +85,13 @@ private:
 };
 }
 
-Result Composition::captureInstrumentState(ProjectDocument& candidate, bool& modified)
+Result Composition::captureInstrumentState(ProjectDocument& candidate, bool& modified, TrackId only)
 {
     if (previewInstrument)
         stop();
     for (auto& [id, entry] : instruments)
     {
-        if (!entry.processor)
+        if (!entry.processor || (only != TrackId{} && id != only))
             continue;
         auto* track = trackFor(candidate, id);
         if (!track || !track->instrumentSlot)

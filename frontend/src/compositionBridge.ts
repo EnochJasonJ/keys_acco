@@ -67,17 +67,37 @@ export function subscribePlayhead(listener: (playing: boolean, tick: number) => 
 
 export type AssignmentStatus = {
   generation: number; style: string; canUndo: boolean; canRedo: boolean; message: string;
-  first?: number; last?: number; replaces?: boolean;
+  first?: number; last?: number; clipTicks?: number; sectionTicks?: number;
+  instrument?: string; compatibility?: string; parts?: ArrangerPart[]; sourceRevision?: number;
 };
 
 export async function arrangerAssignment(
   action: 'Status' | 'Inspect' | 'Commit' | 'Undo' | 'Redo', epoch: number, target?: ClipTarget,
-  section = 0, generation?: number,
+  section = 0, generation?: number, sourceTrack?: number, sound?: string, replacePart?: number, sourceRevision?: number,
 ) {
   const result = await native(1, { type: 'composition', version: 1, action: `styleAssignment${action}`,
-    epoch, target, section, generation, part: 'drums', replace: action === 'Commit' }) as
+    epoch, target, section, generation, sourceTrack, sound, replacePart, sourceRevision, confirmed: action === 'Commit' }) as
     ({ok: boolean; error?: string} & Partial<AssignmentStatus>) | undefined;
   if (!result?.ok) throw new Error(result?.error || 'Keys could not change the arranger assignment');
   if (typeof result.generation !== 'number') throw new Error('Keys returned invalid assignment status');
   return result as AssignmentStatus;
+}
+
+export type ArrangerPart = {
+  id: number; name: string; instrument: string; hosted: boolean; removable: boolean;
+  gain: number; pan: number; mute: boolean; solo: boolean; repeat: boolean;
+  chordFollow: boolean; sourceRoot: number;
+};
+export type ArrangerPartState = {
+  capable?: boolean; enabled?: boolean; attached?: boolean; pending?: number;
+  styleGeneration: number; rows: ArrangerPart[]; canUndo: boolean; canRedo: boolean;
+  parts?: { id: number; state: string; error: string }[];
+};
+export async function arrangerParts(section: number, action = 'status', styleGeneration?: number,
+  id?: number, field?: string, value?: number | boolean) {
+  const result = await native(1, { type: 'arrangerParts', action, section, styleGeneration, id, field, value }) as
+    { ok: boolean; error?: string; state?: ArrangerPartState } | undefined;
+  if (!result?.ok || !result.state || !Array.isArray(result.state.rows))
+    throw new Error(result?.error || 'Keys could not update arranger parts');
+  return result.state;
 }

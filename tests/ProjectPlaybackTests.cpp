@@ -234,6 +234,24 @@ void arrangerParts(unsigned rate, unsigned frames, unsigned count, bool benchmar
         render();
         CHECK(observations[0].position->getBpm().orFallback(0) == controls.bpm());
     }
+    if (!benchmark && !fail && count > 1)
+    {
+        const auto otherCalls = observations[1].calls;
+        const auto firstCalls = observations[0].calls;
+        renderer->setMix(mainASection, bindings[0].id, StylePartMixer{1, -1, true, false});
+        render();
+        CHECK(observations[0].attacks == observations[0].releases);
+        CHECK(observations[0].calls == firstCalls + 1);
+        CHECK(observations[1].calls == otherCalls + 1);
+        render();
+        CHECK(observations[0].calls == firstCalls + 1);
+
+        // Solo the stereo route and hard-pan it independently.
+        renderer->setMix(mainASection, bindings[1].id, StylePartMixer{0.5, 1, false, true});
+        render();
+        CHECK(std::abs(left[frames - 1]) < 1e-6);
+        CHECK(std::abs(right[frames - 1] + 0.25f) < 1e-6);
+    }
     controls.stop();
     render();
     CHECK(observations[0].attacks == observations[0].releases);

@@ -622,20 +622,46 @@ var Composition::request(const var& value)
     if (assignStyle && action.startsWith("styleAssignment"))
     {
         if (action == "styleAssignmentStatus" || action == "styleAssignmentUndo" || action == "styleAssignmentRedo")
-            return assignStyle(value, nullptr, nullptr);
+            return assignStyle(value, nullptr);
         if (action == "styleAssignmentInspect" || action == "styleAssignmentCommit")
         {
             const auto view = service->view(selectedClip);
             const auto* track = findById(document.tracks, selectedTrack);
-            if (!track || track->instrument != Instrument::drums || !view)
-                return reply("Select a clip on a Drums track");
+            if (!track || !view)
+                return reply("Select a MIDI clip");
             const auto fields = value["target"];
             if (id<InstanceId>(fields["id"]) != view->target.instance
                 || id<ContentId>(fields["content"]) != view->target.content
                 || id<RevisionId>(fields["revision"]) != view->target.revision)
                 return reply("The selected clip changed. Inspect the assignment again.", true);
-            const auto* instance = document.clips.find(selectedClip);
-            return assignStyle(value, instance, view->revision.get());
+            if (id<TrackId>(value["sourceTrack"]) != selectedTrack)
+                return reply("The selected track changed. Inspect the assignment again.", true);
+            const auto sourceRevision = value["sourceRevision"];
+            if (action == "styleAssignmentCommit" && (!(sourceRevision.isInt() || sourceRevision.isInt64())
+                || juce::int64(sourceRevision) != revision))
+                return reply("The project changed. Review the assignment again.", true);
+            std::optional<PartInstrument> localSound;
+            const auto sound = value["sound"].toString();
+            if (sound == "drums") localSound = PartInstrument::drums;
+            if (sound == "bass") localSound = PartInstrument::bass;
+            if (sound.isNotEmpty() && !localSound)
+                return reply("Choose a supported local instrument");
+            auto source = document;
+#if KEYS_PLUGIN_HOSTING
+            if (action == "styleAssignmentCommit" && track->instrumentSlot && !localSound)
+            {
+                bool modified = false;
+                if (const auto result = captureInstrumentState(source, modified, selectedTrack); result.failed())
+                    return reply(result.getErrorMessage());
+            }
+#endif
+            PartSnapshot snapshot;
+            if (const auto result = snapshotArrangerPart(snapshot, source, selectedTrack, selectedClip,
+                     view->target.revision, localSound); result.failed())
+                return reply(result.getErrorMessage());
+            auto result = assignStyle(value, &snapshot);
+            result.getDynamicObject()->setProperty("sourceRevision", revision);
+            return result;
         }
     }
 

@@ -16,7 +16,7 @@
 #if KEYS_WEB_UI
 #include "WebTransport.h"
 #include "Composition.h"
-#include "project/ArrangerClipAssignment.h"
+#include "project/ArrangerPartEdits.h"
 #endif
 
 namespace
@@ -315,9 +315,9 @@ public:
             return plugins().descriptionFor(format, identifier);
         });
 #endif
-        composition.setStyleAssignment([this](const auto& request, const auto* clip, const auto* revision)
+        composition.setStyleAssignment([this](const auto& request, const auto* snapshot)
         {
-            return assignmentRequest(request, clip, revision);
+            return assignmentRequest(request, snapshot);
         });
 #endif
         refreshDevices();
@@ -644,7 +644,7 @@ private:
     {
         if (type == "getArrangement")
         {
-            auto reply = keys::transportResult(true, {}, browser.arrangement(encodeStyle(style)));
+            auto reply = keys::transportResult(true, {}, browser.arrangement(encodeLegacyStyle(style)));
             reply.getDynamicObject()->setProperty("editor", browser.initialEditor(webEditorState()));
             return reply;
         }
@@ -761,41 +761,8 @@ private:
             return composition.request(request);
         if (quitting || styleDecisionPending || styleChooser)
             return keys::transportResult(false, "Finish the current file dialog first");
-#if KEYS_PLUGIN_HOSTING
         if (type == "arrangerParts")
-        {
-            if (!styleInstruments)
-                return keys::transportResult(false, "Start with --arranger-parts to enable experimental hosted playback");
-            const auto operation = request["action"].toString();
-            if (operation == "status")
-            {
-                auto status = styleInstruments->status();
-                status.getDynamicObject()->setProperty("styleGeneration", styleGeneration);
-                return keys::transportResult(true, {}, status);
-            }
-            if (operation == "editor")
-            {
-                const auto raw = request["id"];
-                const auto id = static_cast<juce::int64>(raw);
-                if ((!raw.isInt() && !raw.isInt64()) || id <= 0 || id > std::numeric_limits<std::uint32_t>::max()
-                    || !(request["styleGeneration"].isInt() || request["styleGeneration"].isInt64())
-                    || static_cast<juce::int64>(request["styleGeneration"]) != styleGeneration)
-                    return keys::transportResult(false, "Stale style or invalid part ID");
-                const auto opened = styleInstruments->editor(PartId{static_cast<std::uint32_t>(id)});
-                if (opened.wasOk())
-                    styleDirty = true; // Vendor editors can change state without a host notification.
-                return keys::transportResult(opened.wasOk(), opened.getErrorMessage());
-            }
-            if (operation != "legacy" && operation != "enable" && operation != "retry")
-                return keys::transportResult(false, "Unknown part control");
-            if (take || !live.beginStyleEdit())
-                return keys::transportResult(false, "Stop Live Arranger first");
-            styleInstruments->setEnabled(operation != "legacy");
-            live.endStyleEdit();
-            updatePlayback();
-            return keys::transportResult(true, {}, styleInstruments->status());
-        }
-#endif
+            return partRequest(request);
         if (type == "getState")
             return keys::transportResult(true, {}, browser.initial(webState()));
 
@@ -1270,7 +1237,7 @@ private:
 #if KEYS_WEB_UI
         if (webTransport != nullptr)
             webTransport->emitEventIfBrowserIsVisible(keys::arrangementEvent,
-                webTransport->arrangement(encodeStyle(style)));
+                webTransport->arrangement(encodeLegacyStyle(style)));
 #endif
     }
 
@@ -1490,7 +1457,7 @@ private:
         return true;
     }
 
-    bool installStyle(StyleTimeline& next)
+    bool installStyle(StyleTimeline& next, bool retainParts = false, PartId replaced = {})
     {
         auto prepared = Arranger::prepareTimeline(next);
         if (take || !live.beginStyleEdit())
@@ -1501,7 +1468,7 @@ private:
         std::swap(style, next);
 #if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
         if (styleInstruments)
-            styleInstruments->refresh();
+            styleInstruments->refresh(retainParts ? &next : nullptr, replaced);
 #endif
         if (audioReady)
             deviceRender.setArranger(arrangerEndpoint());
@@ -1510,12 +1477,219 @@ private:
     }
 
 #if KEYS_WEB_UI
-    juce::var assignmentRequest(const juce::var& request, const keys::project::ClipInstance* clip,
-                                const keys::project::ClipRevision* revision)
+    juce::Array<juce::var> partRows(unsigned section) const
     {
-        const auto reply = [this](const juce::String& error, const juce::String& message = {}, int section = -1)
+        juce::Array<juce::var> rows;
+        const auto& entries = style.parts.sections[section];
+        const auto add = [&](PartId id, const StylePart* part, unsigned lane)
         {
-            juce::var result = keys::transportResult(error.isEmpty(), error);
+            const auto mix = part ? part->mixer : style.parts.legacyMix[section][lane].value_or(StylePartMixer{});
+            auto row = juce::var(new juce::DynamicObject);
+            auto* object = row.getDynamicObject();
+            object->setProperty("id", juce::int64(static_cast<std::uint32_t>(id)));
+            object->setProperty("name", part ? juce::String(part->name) : lane == drumsTrack ? "Drums" : "Bass");
+            object->setProperty("instrument", !part ? (lane == drumsTrack ? "Built-in Drums" : "Built-in Bass")
+                : part->instrument == PartInstrument::hosted ? juce::String(part->pluginName) + " · " + juce::String(part->format)
+                : part->instrument == PartInstrument::drums ? "Built-in Drums" : "Built-in Bass");
+            object->setProperty("hosted", part && part->instrument == PartInstrument::hosted);
+            object->setProperty("removable", part != nullptr);
+            object->setProperty("gain", mix.gain);
+            object->setProperty("pan", mix.pan);
+            object->setProperty("mute", mix.mute);
+            object->setProperty("solo", mix.solo);
+            object->setProperty("repeat", part && part->repeat);
+            object->setProperty("chordFollow", part && part->chordFollow);
+            object->setProperty("sourceRoot", part ? part->sourceRoot : 0);
+            rows.add(std::move(row));
+        };
+        for (unsigned lane = 0; lane < trackCount; ++lane)
+        {
+            const auto id = keys::style::Parts::legacyId(section, lane);
+            const auto found = std::find_if(entries.begin(), entries.end(), [id](const auto& part) { return part.id == id; });
+            add(id, found == entries.end() ? nullptr : &*found, lane);
+        }
+        for (const auto& part : entries)
+            if (static_cast<unsigned>(part.id) > keys::style::Parts::reserved)
+                add(part.id, &part, 0);
+        return rows;
+    }
+
+    juce::var partRequest(const juce::var& request)
+    {
+        const auto operation = request["action"].toString();
+        const auto section = int(request["section"]);
+        const auto failure = [](const juce::String& error) { return keys::transportResult(false, error); };
+        if (!request["section"].isInt() || section < 0 || section >= sectionCount)
+            return failure("Choose a valid section");
+        const auto status = [&]
+        {
+            juce::var value(new juce::DynamicObject);
+#if KEYS_PLUGIN_HOSTING
+            if (styleInstruments) value = styleInstruments->status();
+            value.getDynamicObject()->setProperty("capable", styleInstruments != nullptr);
+#endif
+            auto* object = value.getDynamicObject();
+            object->setProperty("styleGeneration", styleGeneration);
+            object->setProperty("rows", partRows(section));
+            object->setProperty("canUndo", assignmentHistory.has_value() && assignmentApplied);
+            object->setProperty("canRedo", assignmentHistory.has_value() && !assignmentApplied);
+            return keys::transportResult(true, {}, value);
+        };
+        if (operation == "status")
+            return status();
+
+        const auto generation = request["styleGeneration"];
+        if (!(generation.isInt() || generation.isInt64()) || juce::int64(generation) != styleGeneration)
+            return failure("The style changed. Refresh the part inspector.");
+        const auto raw = request["id"];
+        const auto id = juce::int64(raw);
+        const auto target = PartId{static_cast<std::uint32_t>(id)};
+        auto& entries = style.parts.sections[section];
+        const auto found = std::find_if(entries.begin(), entries.end(), [target](const auto& part) { return part.id == target; });
+        const int lane = id > 0 && id <= keys::style::Parts::reserved && (id - 1) / trackCount == section
+            ? int((id - 1) % trackCount) : -1;
+        const bool validTarget = (raw.isInt() || raw.isInt64()) && id > 0
+            && id <= std::numeric_limits<std::uint32_t>::max() && (lane >= 0 || found != entries.end());
+
+#if KEYS_PLUGIN_HOSTING
+        if (operation == "editor" || operation == "enable" || operation == "legacy" || operation == "retry")
+        {
+            if (!styleInstruments)
+                return failure("Launch Keys with --arranger-parts to enable hosted playback");
+            if (operation == "editor")
+            {
+                if (!validTarget || found == entries.end())
+                    return failure("That instrument is no longer in this section");
+                const auto opened = styleInstruments->editor(target);
+                if (opened.failed()) return failure(opened.getErrorMessage());
+                styleDirty = true;
+                return status();
+            }
+            if (take || !live.beginStyleEdit())
+                return failure("Stop Live Arranger first");
+            auto result = juce::Result::ok();
+            if (operation == "retry")
+                result = validTarget ? styleInstruments->retry(target) : juce::Result::fail("Choose an instrument");
+            else
+                styleInstruments->setEnabled(operation != "legacy");
+            live.endStyleEdit();
+            if (result.failed()) return failure(result.getErrorMessage());
+            updatePlayback();
+            return status();
+        }
+#endif
+        if (operation == "undo" || operation == "redo")
+        {
+            auto command = juce::var(new juce::DynamicObject);
+            command.getDynamicObject()->setProperty("action", operation == "undo" ? "styleAssignmentUndo" : "styleAssignmentRedo");
+            command.getDynamicObject()->setProperty("generation", generation);
+            const auto result = assignmentRequest(command, nullptr);
+            return bool(result["ok"]) ? status() : result;
+        }
+        if (!validTarget)
+            return failure("That part is no longer in this section");
+        if (operation == "mix")
+        {
+            if (take) return failure("Stop recording before changing the part mix");
+            const auto field = request["field"].toString();
+            const auto value = request["value"];
+            auto settings = found != entries.end() ? found->mixer
+                : style.parts.legacyMix[section][lane].value_or(StylePartMixer{});
+            if (field == "gain" && (value.isDouble() || value.isInt())) settings.gain = double(value);
+            else if (field == "pan" && (value.isDouble() || value.isInt())) settings.pan = double(value);
+            else if (field == "mute" && value.isBool()) settings.mute = bool(value);
+            else if (field == "solo" && value.isBool()) settings.solo = bool(value);
+            else return failure("Invalid mixer control");
+            if (!keys::style::validMixer(settings)) return failure("Invalid mixer value");
+            if (found != entries.end()) found->mixer = settings;
+            else style.parts.legacyMix[section][lane] = settings;
+#if KEYS_PLUGIN_HOSTING
+            if (styleInstruments) styleInstruments->setMix(section, target, settings);
+#endif
+            styleModified();
+            updatePlayback();
+            return status();
+        }
+        if (take || live.isPlaying())
+            return failure("Stop Live Arranger before changing parts");
+        auto candidate = style;
+        if (operation == "remove")
+        {
+            keys::project::ArrangerPartEdits edits(candidate);
+            const auto result = edits.remove(static_cast<Section>(section), target);
+            if (result.failed()) return failure(result.getErrorMessage());
+        }
+        else if (operation == "policy" && found != entries.end())
+        {
+            const auto field = request["field"].toString();
+            const auto value = request["value"];
+            auto& part = candidate.parts.sections[section][static_cast<std::size_t>(found - entries.begin())];
+            if (field == "repeat" && value.isBool()) part.repeat = bool(value);
+            else if (field == "chordFollow" && value.isBool()) part.chordFollow = bool(value);
+            else if (field == "sourceRoot" && value.isInt() && int(value) >= 0 && int(value) <= 11)
+                part.sourceRoot = int(value);
+            else return failure("Invalid playback policy");
+        }
+        else return failure("Unknown part action");
+        if (const auto result = installPartChange(std::move(candidate), operation == "remove" ? target : PartId{}); result.failed())
+            return failure(result.getErrorMessage());
+        return status();
+    }
+
+    void publishPartChange()
+    {
+        styleDirty = true;
+        ++styleGeneration;
+        publishWebArrangement();
+        updatePlayback();
+    }
+
+    juce::Result installPartChange(StyleTimeline candidate, PartId replaced = {})
+    {
+#if KEYS_PLUGIN_HOSTING
+        if (styleInstruments)
+        {
+            auto previous = style;
+            if (const auto captured = styleInstruments->capture(previous); captured.failed())
+                return captured;
+            // The edit candidate already carries replacements. Update only unchanged slots.
+            for (unsigned section = 0; section < sectionCount; ++section)
+                for (auto& part : candidate.parts.sections[section])
+                {
+                    if (part.id == replaced || part.instrument != PartInstrument::hosted)
+                        continue;
+                    const auto& prior = previous.parts.sections[section];
+                    const auto found = std::find_if(prior.begin(), prior.end(), [&](const auto& old)
+                    {
+                        return old.id == part.id && old.format == part.format && old.identifier == part.identifier;
+                    });
+                    if (found == prior.end()) continue;
+                    std::erase_if(candidate.parts.states, [&](const auto& entry) { return entry.id == part.id; });
+                    part.state = found->state;
+                    if (part.state != PartId{})
+                        if (const auto bytes = std::find_if(previous.parts.states.begin(), previous.parts.states.end(),
+                                [&](const auto& entry) { return entry.id == part.state; });
+                            bytes != previous.parts.states.end())
+                            candidate.parts.states.push_back(*bytes);
+                }
+            style.parts = std::move(previous.parts);
+        }
+#endif
+        if (const auto valid = keys::style::validateParts(candidate.parts); valid.failed())
+            return valid;
+        if (!installStyle(candidate, true, replaced))
+            return juce::Result::fail("Stop Live Arranger before changing parts");
+        assignmentHistory = std::move(candidate);
+        assignmentApplied = true;
+        publishPartChange();
+        return juce::Result::ok();
+    }
+
+    juce::var assignmentRequest(const juce::var& request, const keys::project::PartSnapshot* snapshot)
+    {
+        const auto reply = [&](const juce::String& error, const juce::String& message = {}, int section = -1)
+        {
+            auto result = keys::transportResult(error.isEmpty(), error);
             auto* state = result.getDynamicObject();
             state->setProperty("generation", styleGeneration);
             state->setProperty("style", styleName);
@@ -1524,15 +1698,26 @@ private:
             state->setProperty("message", message);
             if (section >= 0)
             {
-                const auto range = style.assignments[static_cast<std::size_t>(section)];
+                const auto range = style.assignments[section];
                 state->setProperty("first", range.first + 1);
                 state->setProperty("last", range.last + 1);
-                const auto first = style.bars.begin() + range.first;
-                const auto last = style.bars.begin() + range.last + 1;
-                state->setProperty("replaces", std::any_of(first, last, [](const StyleBar& bar)
+                state->setProperty("sectionTicks", (range.last - range.first + 1) * StyleTimeline::ticksPerBar);
+                state->setProperty("parts", partRows(section));
+                if (snapshot)
                 {
-                    return bar.kick != 0 || bar.snare != 0 || bar.hat != 0 || (bar.recordedTracks & (1u << drumsTrack));
-                }));
+                    const auto& part = snapshot->part;
+                    state->setProperty("clipTicks", juce::int64(part.length));
+                    state->setProperty("instrument", part.instrument == PartInstrument::hosted
+                        ? juce::String(part.pluginName) + " · " + juce::String(part.format)
+                        : part.instrument == PartInstrument::drums ? "Built-in Drums" : "Built-in Bass");
+                    state->setProperty("compatibility", part.instrument != PartInstrument::hosted ? "Built-in instrument"
+                        : part.bypass ? "Instrument is bypassed"
+#if KEYS_PLUGIN_HOSTING
+                        : plugins().descriptionFor(juce::String(part.format), juce::String(part.identifier)).isEmpty()
+                            ? "Plugin is missing from the catalogue. Its preset will be preserved."
+#endif
+                            : "Independent plugin instance. Compatibility is checked when loaded.");
+                }
             }
             return result;
         };
@@ -1540,51 +1725,50 @@ private:
         if (action == "styleAssignmentStatus")
             return reply({});
         if (quitting || styleChooser || styleDecisionPending || take || live.isPlaying())
-            return reply("Stop Live Arranger playback and recording before changing a pattern");
+            return reply("Stop Live Arranger playback and recording before changing parts");
         const auto generation = request["generation"];
-        const bool currentStyle = (generation.isInt() || generation.isInt64())
-            && static_cast<juce::int64>(generation) == styleGeneration;
+        const bool current = (generation.isInt() || generation.isInt64()) && juce::int64(generation) == styleGeneration;
         if (action == "styleAssignmentUndo" || action == "styleAssignmentRedo")
         {
-            if (!currentStyle || !assignmentHistory || assignmentApplied != (action == "styleAssignmentUndo"))
-                return reply("There is no matching assignment to restore");
-            if (!installStyle(*assignmentHistory))
-                return reply("Live Arranger started playing. Stop and try again.");
+            if (!current || !assignmentHistory || assignmentApplied != (action == "styleAssignmentUndo"))
+                return reply("There is no matching part edit to restore");
+            const auto highWater = std::max(style.parts.highWater, assignmentHistory->parts.highWater);
+            assignmentHistory->parts.highWater = highWater;
+#if KEYS_PLUGIN_HOSTING
+            if (styleInstruments)
+            {
+                auto current = style;
+                if (const auto captured = styleInstruments->capture(current); captured.failed())
+                    return reply(captured.getErrorMessage());
+                style.parts = std::move(current.parts);
+            }
+#endif
+            if (!installStyle(*assignmentHistory, true))
+                return reply("Stop Live Arranger and try again");
+            assignmentHistory->parts.highWater = highWater;
             assignmentApplied = !assignmentApplied;
+            publishPartChange();
+            return reply({}, "Part edit restored. Save Style to keep this change.");
         }
-        else
-        {
-            if (!request["section"].isInt() || request["part"].toString() != "drums")
-                return reply("Select an arranger section and the Drums part");
-            const auto section = static_cast<int>(request["section"]);
-            if (section < 0 || section >= sectionCount || !clip || !revision)
-                return reply("This section is unavailable for clip assignment");
-            if (action == "styleAssignmentCommit" &&
-                (!currentStyle || !request["replace"].isBool() || !static_cast<bool>(request["replace"])))
-                return reply("The style changed or replacement was not confirmed. Inspect the destination again.");
-            auto candidate = style;
-            const auto converted = keys::project::assignDrumClip(candidate, static_cast<Section>(section), *clip, *revision);
-            if (converted.failed())
-                return reply(converted.getErrorMessage());
-            if (action == "styleAssignmentInspect")
-                return reply({}, {}, section);
-            if (!installStyle(candidate))
-                return reply("Live Arranger started playing. Stop and try again.");
-            assignmentHistory = std::move(candidate);
-            assignmentApplied = true;
-            assignmentSection = section;
-        }
-        styleDirty = true;
-        ++styleGeneration;
-        timelineGrid.refresh();
-        updateRoll(true);
-        updateTimelineStatus();
-        publishWebArrangement();
-        if (webTransport)
-            webTransport->publishEditor(webEditorState());
-        return reply({}, assignmentApplied
-            ? "Assigned to " + juce::String(sectionNames[assignmentSection]) + juce::String::fromUTF8(" · Drums — Save Style to keep this change.")
-            : "Previous drum pattern restored. Save Style to keep this change.");
+
+        const auto section = int(request["section"]);
+        if (!request["section"].isInt() || section < 0 || section >= sectionCount || !snapshot)
+            return reply("Select a valid arranger section and MIDI clip");
+        if (action == "styleAssignmentInspect")
+            return reply({}, {}, section);
+        const auto target = request["replacePart"];
+        const auto id = juce::int64(target);
+        if (!current || (!target.isVoid() && (!(target.isInt() || target.isInt64()) || id <= 0
+            || id > std::numeric_limits<std::uint32_t>::max() || !request["confirmed"].isBool()
+            || !bool(request["confirmed"]))))
+            return reply("Inspect the destination again and confirm any replacement");
+        auto candidate = style;
+        keys::project::ArrangerPartEdits edits(candidate);
+        if (const auto result = edits.assign(static_cast<Section>(section), *snapshot, PartId{static_cast<std::uint32_t>(id)}); result.failed())
+            return reply(result.getErrorMessage());
+        if (const auto result = installPartChange(std::move(candidate), PartId{static_cast<std::uint32_t>(id)}); result.failed())
+            return reply(result.getErrorMessage());
+        return reply({}, "Assigned to " + juce::String(sectionNames[section]) + ". Save Style to keep this change.");
     }
 #endif
 
@@ -1750,7 +1934,7 @@ private:
     void updatePlayback()
     {
 #if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
-        if (styleInstruments && styleInstruments->enabled() && style.parts.enhanced())
+        if (styleInstruments && styleInstruments->enabled())
         {
             if (!take && !quitting && !live.isPlaying())
                 ensureAudio();
@@ -1760,13 +1944,13 @@ private:
             int unavailable = 0;
             const auto* parts = status["parts"].getArray();
             for (const auto& part : *parts)
-                if (part["state"].toString() == "unavailable" || part["state"].toString() == "failed")
+                if (part["state"].toString() == "unavailable" || part["state"].toString() == "failed" || part["state"].toString() == "incompatible")
                     ++unavailable;
             const auto label = pending > 0 ? juce::String(pending) + " parts pending · wait or select legacy-only playback"
                 : !static_cast<bool>(status["attached"]) ? juce::String("Enhanced playback unavailable · select legacy-only playback")
                 : unavailable ? juce::String(unavailable) + " unavailable or failed parts"
                               : juce::String("Enhanced arranger parts ready");
-            if (label != partStatus)
+            if (style.parts.enhanced() && label != partStatus)
             {
                 partStatus = label;
                 showStyleError(label);

@@ -390,11 +390,52 @@ void projectLifecycle()
     std::printf("RSS MiB: selection %.2f -> %.2f; repeated reopen %.2f -> %.2f; closed %.2f\n",
                 residentBefore, residentAfterSelection, residentBeforeReopens, residentAfterReopens, residentMiB());
 }
+
+void arrangerAssignmentBridge()
+{
+    Host host;
+    auto doc = project(host.vst, host.au);
+    juce::TemporaryFile file(juce::File::getCurrentWorkingDirectory()
+        .getNonexistentChildFile("arranger-bridge", ".keysproject"));
+    CHECK(saveProject(file.getFile(), doc).wasOk());
+    CHECK(host.composition.openFrom(file.getFile()).wasOk());
+    CHECK(bool(host.composition.request(object({{"version", 1}, {"epoch", host.composition.state()["epoch"]},
+        {"action", "select"}, {"track", 1}, {"clip", 1}}))["ok"]));
+    unsigned callbacks = 0;
+    StyleTimeline style = StyleTimeline::starter();
+    host.composition.setStyleAssignment([&](const auto& request, const PartSnapshot* snapshot)
+    {
+        CHECK(snapshot && snapshot->part.instrument == PartInstrument::hosted);
+        CHECK(snapshot->part.notes[0].pitch == 60 && snapshot->state.size() == 1 && snapshot->state[0] == 'a');
+        ++callbacks;
+        if (request["action"].toString() == "styleAssignmentCommit")
+        {
+            ArrangerPartEdits edits(style);
+            CHECK(edits.assign(mainASection, *snapshot).wasOk());
+        }
+        return object({{"ok", true}});
+    });
+    const auto send = [&](const char* action, const juce::var& revision, int track = 1)
+    {
+        const auto state = host.composition.state();
+        return host.composition.request(object({{"version", 1}, {"epoch", state["epoch"]}, {"action", action},
+            {"sourceTrack", track}, {"target", state["clip"]}, {"sourceRevision", revision}}));
+    };
+    const auto reviewed = send("styleAssignmentInspect", {});
+    CHECK(bool(reviewed["ok"]) && reviewed["sourceRevision"].isInt());
+    CHECK(!bool(send("styleAssignmentCommit", int(reviewed["sourceRevision"]) - 1)["ok"]));
+    CHECK(!bool(send("styleAssignmentCommit", reviewed["sourceRevision"], 2)["ok"]));
+    CHECK(callbacks == 1);
+    CHECK(bool(send("styleAssignmentCommit", reviewed["sourceRevision"])["ok"]));
+    CHECK(callbacks == 2 && style.parts.sections[mainASection].size() == 1);
+}
+
 }
 
 int main()
 {
     juce::ScopedJuceInitialiser_GUI init;
     editorLifetimes();
+    arrangerAssignmentBridge();
     projectLifecycle();
 }

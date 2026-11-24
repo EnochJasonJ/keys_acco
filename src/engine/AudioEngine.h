@@ -56,6 +56,7 @@ struct AudioBlock
     // Optional full dense array in the active plan's order. Blank entries are silent.
     // Nonempty channel views start at frame zero and cover exactly this block.
     std::span<const HostedSourceBlock> hosted {};
+    std::span<const Stereo> trackTrim {}; // Optional dense block-local gain multipliers.
 };
 
 enum class PostResult { accepted, queueFull };

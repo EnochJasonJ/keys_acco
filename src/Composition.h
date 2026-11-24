@@ -3,6 +3,7 @@
 #include "CompositionPreview.h"
 #include "DeviceRender.h"
 #include "ProjectQuit.h"
+#include "project/ArrangerPartEdits.h"
 #include "project/MidiEditService.h"
 #include "project/ProjectFile.h"
 #include <map>
@@ -27,8 +28,7 @@ public:
     void tick();
     void stop();
     void requestQuit(juce::Component& parent, std::function<void(bool)> completion);
-    using StyleAssignment = std::function<juce::var(const juce::var&, const project::ClipInstance*,
-                                                   const project::ClipRevision*)>;
+    using StyleAssignment = std::function<juce::var(const juce::var&, const project::PartSnapshot*)>;
     void setStyleAssignment(StyleAssignment callback) { assignStyle = std::move(callback); }
 #if KEYS_PLUGIN_HOSTING
     using PluginLookup = std::function<juce::String(const juce::String&, const juce::String&)>;
@@ -67,7 +67,7 @@ private:
 
     juce::Result enqueueInstrument(project::TrackId, const juce::String& format, const juce::String& identifier, bool restore);
     juce::Result captureInstrumentState();
-    juce::Result captureInstrumentState(project::ProjectDocument& candidate, bool& modified);
+    juce::Result captureInstrumentState(project::ProjectDocument& candidate, bool& modified, project::TrackId only = {});
     juce::Result showInstrumentEditor(project::TrackId);
     juce::Result deleteHostedTrack(project::TrackId);
     void restoreInstruments();

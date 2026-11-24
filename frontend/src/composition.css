@@ -50,3 +50,6 @@
 }
 .comp-assignment-dialog::backdrop { background: rgb(0 0 0 / 55%); }
 .comp-assignment-dialog h3 { margin-top: 0; }
+
+.comp-assignment-dialog label { display: grid; gap: 3px; margin-block: 8px; }
+.comp-assignment-dialog select { width: 100%; }

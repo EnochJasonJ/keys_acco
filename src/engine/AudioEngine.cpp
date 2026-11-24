@@ -416,8 +416,9 @@ void AudioEngine::render(AudioBlock block, std::uint32_t first, std::uint32_t en
             else if (hasInstrument)
                 signal.left = signal.right = instrumentSample(path, runtime);
             const auto gain = runtime.gain.step();
-            signal.left *= gain.left;
-            signal.right *= gain.right;
+            const auto trim = index < block.trackTrim.size() ? block.trackTrim[index] : Stereo{1, 1};
+            signal.left *= gain.left * trim.left;
+            signal.right *= gain.right * trim.right;
             peak(meter.track[index].peak, signal);
             accumulate(buffer[frame], path.delay.exchange(signal));
         }

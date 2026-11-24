@@ -199,3 +199,12 @@ kbd { font: inherit; font-size: 10px; color: var(--soft); }
 /* Keep marker labels aligned with clip names at the start of their range. */
 .arrangement .marker { text-align: left; }
 .region[data-selected="true"] { border-color: #9eaec9; }
+
+.part-inspector, .part-controls { display: grid; gap: 6px; }
+.part-inspector { padding-bottom: 8px; }
+.part-inspector p { margin: 0; overflow-wrap: anywhere; }
+.part-inspector label { display: grid; gap: 3px; min-width: 0; }
+.part-inspector label.part-check { display: flex; align-items: center; gap: 6px; }
+.part-inspector input[type="number"], .part-inspector select { width: 100%; min-width: 0; }
+.part-mix { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+.part-mix button[aria-pressed="true"] { background: var(--focus, #4e5873); }

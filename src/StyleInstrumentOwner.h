@@ -13,7 +13,8 @@ public:
     using Lookup = std::function<juce::String(const juce::String&, const juce::String&)>;
     StyleInstrumentOwner(DeviceRender&, Arranger&, LiveControls&, const StyleTimeline&, Lookup);
     ~StyleInstrumentOwner();
-    void refresh();
+    void refresh(const StyleTimeline* previous = nullptr, PartId replaced = {});
+    juce::Result retry(PartId);
     void detach();
     void service();
     void setEnabled(bool);
@@ -24,6 +25,8 @@ public:
     juce::Result capture(StyleTimeline&);
     bool edited() const noexcept;
     void markSaved() noexcept;
+    void setMix(unsigned section, PartId id, const StylePartMixer& mix) noexcept
+    { if (renderer) renderer->setMix(section, id, mix); }
     juce::AudioIODeviceCallback* endpoint() const noexcept { return renderer ? static_cast<juce::AudioIODeviceCallback*>(renderer.get()) : &arranger; }
 
 private:
@@ -53,6 +56,7 @@ private:
         juce::String state = "pending";
         juce::String error;
         std::optional<juce::MemoryBlock> reprepareState;
+        DeviceRender::Configuration device;
     };
     DeviceRender& device;
     Arranger& arranger;

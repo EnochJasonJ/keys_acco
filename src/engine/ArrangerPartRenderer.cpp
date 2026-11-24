@@ -67,7 +67,7 @@ struct ArrangerPartRenderer::Route
     juce::MidiBuffer midi;
     std::size_t cursor = 0;
     std::uint64_t cycle = 0, generation = 0;
-    bool audible = false, started = false, processed = false;
+    bool audible = true, started = false, processed = false;
     std::atomic<bool> fault {false};
 
     void begin(double tick) noexcept
@@ -103,7 +103,27 @@ struct ArrangerPartRenderer::SectionPlan
     explicit SectionPlan(unsigned rate) : mixer(rate) {}
     AudioEngine mixer;
     std::vector<std::unique_ptr<Route>> routes;
+    struct Mix
+    {
+        PartId id {};
+        std::atomic<std::uint64_t> value {0};
+        bool mono = false, available = true;
+        void set(const StylePartMixer& mix) noexcept
+        {
+            const auto side = [&](double pan)
+            {
+                return static_cast<std::uint64_t>(65536 * mix.gain *
+                    std::sqrt(mono ? 1 + pan : 1 + std::min(0.0, pan)));
+            };
+            value.store(side(-mix.pan) | (side(mix.pan) << 22) |
+                (std::uint64_t(mix.mute) << 44) | (std::uint64_t(mix.solo) << 45), std::memory_order_relaxed);
+        }
+    };
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::array<Mix, maxTracks> mix;
     std::array<HostedSourceBlock, maxTracks> sources {};
+    std::array<Stereo, maxTracks> trim {};
+    std::array<bool, maxTracks> audible {};
     std::size_t tracks = 0;
 };
 
@@ -135,8 +155,6 @@ std::unique_ptr<ArrangerPartRenderer> ArrangerPartRenderer::prepare(Arranger& ar
         project.master = BusId{1};
         project.buses.push_back({project.master, "Master", {}, 2, {}, {}});
         std::vector<HostedSourceLayout> layouts;
-        const auto applyMixer = [](Track& track, const StylePartMixer& mix)
-        { track.mixer = {mix.gain, mix.pan, mix.mute, mix.solo}; };
         for (unsigned lane = 0; lane < trackCount; ++lane)
         {
             Track track;
@@ -147,17 +165,14 @@ std::unique_ptr<ArrangerPartRenderer> ArrangerPartRenderer::prepare(Arranger& ar
             track.audioInput = int(lane * 2 + 1);
             track.audioChannels = 2;
             track.monitoring = MonitorMode::on;
+            auto& mix = section->mix[lane];
             if (!legacy)
             {
-                const auto& mix = style.parts.legacyMix[index][lane];
-                if (mix) applyMixer(track, *mix);
-                if (std::any_of(style.parts.sections[index].begin(), style.parts.sections[index].end(),
-                    [&](const auto& p) { return p.id == style::Parts::legacyId(index, lane); }))
-                {
-                    track.mixer.mute = true;
-                    track.mixer.solo = false;
-                }
+                mix.id = style::Parts::legacyId(index, lane);
+                mix.available = std::none_of(style.parts.sections[index].begin(), style.parts.sections[index].end(),
+                    [&](const auto& part) { return part.id == mix.id; });
             }
+            mix.set(legacy ? StylePartMixer{} : style.parts.legacyMix[index][lane].value_or(StylePartMixer{}));
             project.tracks.push_back(track);
         }
         if (!legacy)
@@ -170,7 +185,8 @@ std::unique_ptr<ArrangerPartRenderer> ArrangerPartRenderer::prepare(Arranger& ar
             track.id = route->track;
             track.name = juce::String(part.name);
             track.output = project.master;
-            applyMixer(track, part.mixer);
+            auto& mix = section->mix[project.tracks.size()];
+            mix.id = part.id;
             track.instrument = part.instrument == PartInstrument::bass ? Instrument::bass :
                                part.instrument == PartInstrument::drums ? Instrument::drums : Instrument::plugin;
             if (part.instrument == PartInstrument::hosted)
@@ -187,10 +203,11 @@ std::unique_ptr<ArrangerPartRenderer> ArrangerPartRenderer::prepare(Arranger& ar
                 }
                 else
                 {
-                    track.mixer.mute = true;
-                    track.mixer.solo = false;
+                    mix.available = false;
                 }
             }
+            mix.mono = route->instrument ? route->instrument->outputChannels() == 1 : part.instrument != PartInstrument::hosted;
+            mix.set(part.mixer);
             route->mapped.resize(part.notes.size(), -1);
             for (unsigned i = 0; i < part.notes.size(); ++i)
             {
@@ -219,7 +236,7 @@ std::unique_ptr<ArrangerPartRenderer> ArrangerPartRenderer::prepare(Arranger& ar
         for (auto& route : section->routes)
         {
             route->dense = *plan.plan->trackIndex(route->track);
-            route->audible = plan.plan->trackAudible(route->dense);
+
         }
         if (section->mixer.publish(plan.plan) != PublishResult::accepted
             || section->mixer.post({EventKind::resume}) != PostResult::accepted
@@ -256,6 +273,18 @@ bool ArrangerPartRenderer::failed(PartId id) const noexcept
     return false;
 }
 
+void ArrangerPartRenderer::setMix(unsigned index, PartId id, const StylePartMixer& value) noexcept
+{
+    if (index >= sections.size() || !style::validMixer(value))
+        return;
+    for (auto& mix : sections[index]->mix)
+        if (mix.available && mix.id == id)
+        {
+            mix.set(value);
+            return;
+        }
+}
+
 void ArrangerPartRenderer::leaveSection() noexcept
 {
     if (active < 0)
@@ -273,6 +302,7 @@ void ArrangerPartRenderer::leaveSection() noexcept
         }
         std::fill(route->mapped.begin(), route->mapped.end(), -1);
         route->started = route->processed = false;
+        route->audible = true;
     }
     section.mixer.requestStop();
     section.mixer.process({nullptr, nullptr, 0});
@@ -311,6 +341,22 @@ void ArrangerPartRenderer::mixChunk(float* const* outputs, int channels, unsigne
     auto& section = active < 0 ? *legacy : *sections[active];
     auto sources = std::span(section.sources).first(section.tracks);
     std::fill(sources.begin(), sources.end(), HostedSourceBlock{});
+    std::array<std::uint64_t, maxTracks> packed {};
+    bool anySolo = false;
+    for (std::size_t i = 0; i < section.tracks; ++i)
+    {
+        packed[i] = section.mix[i].value.load(std::memory_order_relaxed);
+        anySolo |= section.mix[i].available && (packed[i] & (1ull << 45));
+    }
+    for (std::size_t i = 0; i < section.tracks; ++i)
+    {
+        constexpr auto gainMask = (1ull << 22) - 1;
+        const auto value = packed[i];
+        section.audible[i] = section.mix[i].available && !(value & (1ull << 44))
+            && (!anySolo || (value & (1ull << 45)));
+        section.trim[i] = section.audible[i]
+            ? Stereo{float(value & gainMask) / 65536, float((value >> 22) & gainMask) / 65536} : Stereo{};
+    }
     std::size_t total = 0;
     nextSample = sample + count;
     lastTick = active < 0 ? 0.0 : ticks[start + count - 1] + clock.bpm * 16.0 / deviceRate;
@@ -320,8 +366,14 @@ void ArrangerPartRenderer::mixChunk(float* const* outputs, int channels, unsigne
     for (auto& owned : section.routes)
     {
         auto& route = *owned;
-        if (!route.audible || route.fault.load(std::memory_order_relaxed))
+        const auto audible = section.audible[route.dense];
+        if (route.fault.load(std::memory_order_relaxed))
             continue;
+        if (!audible && !route.started)
+        {
+            route.audible = false;
+            continue;
+        }
         const auto previous = total;
         auto heldBefore = route.held;
         const auto touchedBefore = route.touched;
@@ -360,13 +412,33 @@ void ArrangerPartRenderer::mixChunk(float* const* outputs, int channels, unsigne
                 valid = builtIn(frame, EventKind::replaceClip);
             std::fill(route.mapped.begin(), route.mapped.end(), -1);
         };
+        if (!audible)
+        {
+            if (route.instrument)
+            {
+                route.releaseMidi(0);
+                if (!route.midi.isEmpty())
+                    route.instrument->renderPreparedMidi(static_cast<int>(count), route.midi);
+            }
+            else
+            {
+                // The normal admission limit reserves a cleanup entry per track.
+                ordered[total] = {{0, {EventKind::replaceClip, route.track}}, static_cast<unsigned>(total)};
+                ++total;
+            }
+            std::fill(route.mapped.begin(), route.mapped.end(), -1);
+            route.started = route.processed = false;
+            route.audible = false;
+            continue;
+        }
         if (!route.started)
         {
-            route.begin(clock.mark == Arranger::ClockMark::immediateFill ? ticks[start] : 0.0);
+            route.begin(!route.audible || clock.mark == Arranger::ClockMark::immediateFill ? ticks[start] : 0.0);
             ++route.generation;
             if (!route.instrument)
                 valid = builtIn(0, EventKind::replaceClip);
         }
+        route.audible = true;
         for (unsigned frame = 0; valid && frame < count; ++frame)
         {
             const double tick = ticks[start + frame];
@@ -466,7 +538,7 @@ void ArrangerPartRenderer::mixChunk(float* const* outputs, int channels, unsigne
     for (std::size_t i = 0; i < total; ++i)
         merged[i] = ordered[i].event;
     const float* inputs[]{drums.data() + start, drums.data() + start, bass.data() + start, bass.data() + start};
-    section.mixer.process({left.data(), right.data(), count, inputs, sources}, std::span(merged).first(total));
+    section.mixer.process({left.data(), right.data(), count, inputs, sources, std::span(section.trim).first(section.tracks)}, std::span(merged).first(total));
     for (int ch = 0; ch < channels; ++ch)
         if (auto* output = outputs[ch])
         {

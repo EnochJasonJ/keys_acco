@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { initialState, sections, sendCommand, sendShortcut, subscribe, sectionLabels } from './bridge';
 import type { Command, Transport } from './bridge';
 import { Arrange } from './Arrange';
 import { CompositionView } from './CompositionView';
+import type { PartDestination } from './CompositionView';
 import { PluginBrowser } from './PluginBrowser';
 import { Icon } from './Icon';
 import './transport.css';
@@ -51,6 +52,7 @@ function App() {
   const [error, setError] = useState('');
   const [recordSlot, setRecordSlot] = useState<HTMLDivElement | null>(null);
   const store = useRef<Transport | undefined>(undefined);
+  const [partDestination, setPartDestination] = useState<PartDestination>();
   const [composing, setComposing] = useState(false);
   const compositionOpen = useRef(false);
   const pluginBrowserOpen = useRef(false);
@@ -116,12 +118,17 @@ function App() {
     return code ? <kbd>{keyLabel(code)}</kbd> : null;
   }
 
+  const replacePart = useCallback((destination: PartDestination) => {
+    setPartDestination(destination);
+    showComposition(true);
+  }, []);
+
   const status = state?.countingIn ? 'Count-in' : state?.recording ? 'Recording'
     : state?.playing ? 'Playing' : 'Stopped';
   const next = state?.queued ?? (state?.playing && state.active !== state.selected ? state.selected : null);
 
   if (browsing) return <PluginBrowser close={() => showPluginBrowser(false)} />;
-  if (composing) return <CompositionView close={() => showComposition(false)} />;
+  if (composing) return <CompositionView destination={partDestination} close={() => { setPartDestination(undefined); showComposition(false); }} />;
 
   return (
     <main>
@@ -166,7 +173,7 @@ function App() {
           {next && <span className="section-status">Next: {sectionLabels[next]}</span>}
         </section>
       </div>
-      <Arrange transport={state} recordSlot={recordSlot} />
+      <Arrange transport={state} recordSlot={recordSlot} replace={replacePart} />
       {(error || state?.error) && <p className="error" role="alert">{error || state?.error}</p>}
     </main>
   );

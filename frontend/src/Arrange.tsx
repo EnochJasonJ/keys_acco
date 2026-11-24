@@ -3,6 +3,8 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { MidiNoteCanvas } from './MidiNoteCanvas';
 import { Icon } from './Icon';
+import { ArrangerPartInspector } from './ArrangerPartInspector';
+import type { PartDestination } from './CompositionView';
 import { editArrangement, initialArrangement, sectionLabels, sections, subscribeArrangement } from './bridge';
 import type { Edit, Editor, Note, Project, Range, Section, Track, Transport } from './bridge';
 
@@ -30,7 +32,7 @@ function noteName(pitch: number) {
   return pitchNames[pitch % 12] + (Math.floor(pitch / 12) - 1);
 }
 
-export function Arrange({ transport, recordSlot }: { transport: Transport | undefined; recordSlot: HTMLDivElement | null }) {
+export function Arrange({ transport, recordSlot, replace }: { transport: Transport | undefined; recordSlot: HTMLDivElement | null; replace: (destination: PartDestination) => void }) {
   const [project, setProject] = useState<Project>();
   const [editor, setEditor] = useState<Editor>();
   const [issue, setIssue] = useState('');
@@ -220,6 +222,8 @@ export function Arrange({ transport, recordSlot }: { transport: Transport | unde
           <h3>Section assignment</h3>
           {controls}
         </div>
+        <ArrangerPartInspector key={editor.section} section={['MAIN_A', 'MAIN_B', 'INTRO', 'FILL', 'ENDING', 'MAIN_C', 'BREAK'].indexOf(editor.section)} label={sectionLabels[editor.section]}
+          playing={playing} recording={recording} styleRevision={project.revision} replace={replace} />
       </aside>}
       <div className="track-column">
         <div className="track-heading">Tracks</div>

@@ -18,6 +18,7 @@ public:
     void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int,
                                           const juce::AudioIODeviceCallbackContext&) override;
     bool failed(PartId) const noexcept;
+    void setMix(unsigned section, PartId, const StylePartMixer&) noexcept;
     void retireAfterDetach() noexcept;
 
 private:
