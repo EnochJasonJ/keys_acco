@@ -1,3 +1,4 @@
+#include "EngineTestDevice.h"
 #include "engine/AudioEngine.h"
 #include "DeviceRender.h"
 #include <chrono>
@@ -18,30 +19,7 @@ using Clock = std::chrono::steady_clock;
 constexpr std::uint32_t rate = 48000, frames = 256;
 constexpr std::size_t blocks = 600;
 constexpr auto period = std::chrono::duration<double>(static_cast<double>(frames) / rate);
-class TestDevice final : public juce::AudioIODevice
-{
-public:
-    TestDevice() : AudioIODevice("test", "test") {}
-    juce::StringArray getOutputChannelNames() override { return {}; }
-    juce::StringArray getInputChannelNames() override { return {}; }
-    juce::Array<double> getAvailableSampleRates() override { return { 48000 }; }
-    juce::Array<int> getAvailableBufferSizes() override { return { frames }; }
-    int getDefaultBufferSize() override { return frames; }
-    juce::String open(const juce::BigInteger&, const juce::BigInteger&, double, int) override { return {}; }
-    void close() override {}
-    bool isOpen() override { return true; }
-    void start(juce::AudioIODeviceCallback*) override {}
-    void stop() override {}
-    bool isPlaying() override { return true; }
-    juce::String getLastError() override { return {}; }
-    int getCurrentBufferSizeSamples() override { return frames; }
-    double getCurrentSampleRate() override { return 48000; }
-    int getCurrentBitDepth() override { return 32; }
-    juce::BigInteger getActiveOutputChannels() const override { return {}; }
-    juce::BigInteger getActiveInputChannels() const override { return {}; }
-    int getOutputLatencyInSamples() override { return 0; }
-    int getInputLatencyInSamples() override { return 0; }
-};
+
 
 double peakRam()
 {

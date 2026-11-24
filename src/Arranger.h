@@ -6,6 +6,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <algorithm>
 #include <atomic>
+#include <span>
 
 class LiveControls
 {
@@ -246,6 +247,29 @@ public:
     void audioDeviceIOCallbackWithContext(const float* const*, int, float* const* outputs,
                                          int channels, int samples,
                                          const juce::AudioIODeviceCallbackContext&) override;
+    enum class ClockMark { blockStart, stepBoundary, immediateFill };
+    struct ClockPoint
+    {
+        ClockMark mark;
+        unsigned frame;
+        std::uint64_t transportSample, pass;
+        int section, bar, sectionBar, step, bpm;
+        double barTick;
+        bool playing, recording, countIn;
+        bool operator==(const ClockPoint&) const = default;
+    };
+    // Points are relative to the original device block. A step at frame == frames
+    // describes the state entering the next block. Overflow never affects sound.
+    struct ClockTrace
+    {
+        std::span<ClockPoint> storage;
+        std::size_t count = 0;
+        bool overflow = false;
+    };
+    struct Stems { std::span<float> drums, bass, cue; };
+    void renderLegacyBlock(float* const* outputs, int channels, int frames,
+                           const juce::AudioIODeviceCallbackContext&, ClockTrace* trace = nullptr,
+                           Stems* stems = nullptr) noexcept;
     int currentBeat() const noexcept { return beat.load(std::memory_order_relaxed); }
     int activeSection() const noexcept { return active.load(std::memory_order_relaxed); }
 
@@ -259,7 +283,8 @@ private:
     void beginRecordingBar(bool starting, double outputTimeMs) noexcept;
     void triggerClick(int step) noexcept;
     bool trackEnabled(int track) const noexcept;
-    float nextSample() noexcept;
+    float nextSample(Stems*, int frame) noexcept;
+    void traceClock(ClockTrace&, ClockMark, unsigned frame, std::uint64_t sample, int bpm) const noexcept;
 
     LiveControls& live;
 
@@ -289,6 +314,7 @@ private:
     int step = 0;
     int section = mainASection;
     bool running = false;
+    std::uint64_t transportSamples = 0, sectionPass = 0;
 
     float click = 0, clickPhase = 0, clickAdvance = 0, clickDecay = 0;
     float kickPhase = 0, kick = 0, snare = 0, hat = 0;

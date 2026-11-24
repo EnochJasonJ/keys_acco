@@ -1,4 +1,7 @@
 #include "engine/AudioEngine.h"
+#include "engine/LegacyArrangerMixer.h"
+#include "EngineTestDevice.h"
+#include <chrono>
 #include "engine/SessionHandoff.h"
 #include "engine/TrackEdits.h"
 #include "project/ProjectFile.h"
@@ -550,13 +553,247 @@ void publishAndRetire()
     }
     CHECK(collected == 300 && blocks.load() > 0);
 }
+struct LegacyPair
+{
+    LiveControls directLive, mixedLive;
+    Arranger direct{directLive}, mixed{mixedLive};
+    TestDevice device;
+    std::unique_ptr<LegacyArrangerMixer> adapter;
+    std::array<Arranger::ClockPoint, 128> directPoints {}, mixedPoints {};
+    Arranger::ClockTrace trace{directPoints}, mixedTrace{mixedPoints};
+    std::array<float, 2048> directPcm{}, mixedPcm{}, right{};
+    float peakDelta = 0;
+
+    LegacyPair(unsigned rate, unsigned frames)
+        : device(rate, frames), adapter(LegacyArrangerMixer::prepare(rate, frames))
+    {
+        CHECK(adapter);
+        auto style = StyleTimeline::starter();
+        for (int beat = 0; beat < 3840; beat += 4)
+            style.notes.push_back({drumsTrack, beat, 1, 36, 80});
+        style.bars.front().recordedTracks = 1u << drumsTrack;
+        // A two-bar Main B exercises contiguous advances as well as loop re-entry.
+        style.assignments[mainBSection] = {1, 2};
+        direct.replaceTimeline(style);
+        mixed.replaceTimeline(style);
+        direct.audioDeviceAboutToStart(&device);
+        mixed.audioDeviceAboutToStart(&device);
+        while (directLive.bpm() != 120)
+            command(LiveControls::tempoUp);
+    }
+
+    void command(LiveControls::Command action)
+    {
+        directLive.command(action);
+        mixedLive.command(action);
+    }
+
+    void render(int frames, bool expectedMixed = true)
+    {
+        float* dry[] {directPcm.data()};
+        float* wet[] {mixedPcm.data(), right.data()};
+        heapOperations = 0;
+        inCallback = true;
+        const std::uint64_t hostNs = 1000000;
+        direct.renderLegacyBlock(dry, 1, frames, {&hostNs}, &trace);
+        const auto usedMixer = adapter->render(mixed, wet, 2, frames, {&hostNs}, &mixedTrace);
+        inCallback = false;
+        CHECK(usedMixer == expectedMixed && heapOperations == 0);
+        CHECK(!trace.overflow && !mixedTrace.overflow && trace.count == mixedTrace.count && trace.count > 0);
+        CHECK(trace.storage[0].frame == 0);
+        CHECK(direct.timelineTick() == mixed.timelineTick() && direct.activeSection() == mixed.activeSection());
+        for (std::size_t i = 0; i < trace.count; ++i)
+        {
+            CHECK(trace.storage[i] == mixedTrace.storage[i]);
+            CHECK(trace.storage[i].frame <= static_cast<unsigned>(frames));
+            if (i > 0)
+                CHECK(trace.storage[i].frame > trace.storage[i - 1].frame
+                      && trace.storage[i].transportSample == trace.storage[0].transportSample + trace.storage[i].frame);
+        }
+        for (int i = 0; i < frames; ++i)
+        {
+            peakDelta = std::max(peakDelta, std::abs(directPcm[i] - mixedPcm[i]));
+            CHECK(mixedPcm[i] == right[i] && peakDelta <= 1e-6f);
+        }
+    }
+
+    void until(int section, int frames)
+    {
+        for (int i = 0; direct.activeSection() != section && i < 10000; ++i)
+            render(frames);
+        CHECK(direct.activeSection() == section);
+    }
+};
+
+void legacyMixerMatrix()
+{
+    using Mark = Arranger::ClockMark;
+    for (unsigned rate : {44100u, 48000u})
+        for (unsigned frames : {128u, 256u, 512u})
+        {
+            LegacyPair pair(rate, frames);
+            pair.command(LiveControls::intro);
+            pair.render(static_cast<int>(frames));
+            CHECK(pair.trace.storage[0].section == introSection && pair.trace.storage[0].transportSample == 0);
+            pair.until(mainASection, frames);
+            const auto boundary = pair.trace.storage[pair.trace.count - 1];
+            CHECK(boundary.section == mainASection && boundary.bar == 0 && boundary.sectionBar == 0);
+            // Independent single-frame reference to the legacy public clock.
+            LiveControls referenceLive;
+            Arranger reference(referenceLive);
+            reference.audioDeviceAboutToStart(&pair.device);
+            while (referenceLive.bpm() != 120) referenceLive.command(LiveControls::tempoUp);
+            referenceLive.command(LiveControls::intro);
+            float sample = 0;
+            float* output[] {&sample};
+            std::uint64_t referenceFrame = 0;
+            while (reference.activeSection() != mainASection && referenceFrame < rate * 3)
+            {
+                reference.audioDeviceIOCallbackWithContext(nullptr, 0, output, 1, 1, {});
+                ++referenceFrame;
+            }
+            CHECK(reference.activeSection() == mainASection && boundary.transportSample == referenceFrame);
+
+            for (int block = 0; pair.trace.storage[pair.trace.count - 1].pass == boundary.pass && block < 10000; ++block)
+                pair.render(frames);
+            CHECK(pair.trace.storage[pair.trace.count - 1].pass > boundary.pass && pair.direct.activeSection() == mainASection);
+            pair.command(LiveControls::mainB);
+            pair.until(mainBSection, frames);
+            pair.render(3);
+            const auto previous = pair.trace.storage[0];
+            pair.command(LiveControls::fill);
+            pair.render(1);
+            const auto fill = pair.trace.storage[0];
+            CHECK(fill.mark == Mark::immediateFill && fill.section == fillSection
+                && fill.transportSample == previous.transportSample + 3 && fill.barTick >= previous.barTick
+                && fill.pass > previous.pass && fill.step == previous.step);
+            pair.until(mainBSection, frames);
+            pair.command(LiveControls::tempoUp);
+            pair.render(3);
+            CHECK(pair.trace.storage[0].bpm == 121);
+            pair.command(LiveControls::mainC);
+            pair.until(mainCSection, frames);
+            pair.command(LiveControls::breakBar);
+            pair.until(breakSection, frames);
+            pair.until(mainCSection, frames);
+            pair.command(LiveControls::ending);
+            pair.until(endingSection, frames);
+            pair.until(-1, frames);
+            CHECK(!pair.directLive.isPlaying() && !pair.trace.storage[pair.trace.count - 1].playing);
+            pair.render(frames + 1, false); // Unprepared size selects the original renderer.
+
+            pair.direct.prepareRecording({0, 0}, drumsTrack);
+            pair.mixed.prepareRecording({0, 0}, drumsTrack);
+            pair.directLive.recording.store(1);
+            pair.mixedLive.recording.store(1);
+            pair.render(frames);
+            CHECK(pair.trace.storage[0].countIn && pair.trace.storage[0].recording && pair.trace.storage[0].bar == -1);
+            CHECK(std::any_of(pair.mixedPcm.begin(), pair.mixedPcm.begin() + frames,
+                              [](float value) { return value != 0; })); // Cue remains audible.
+            for (int i = 0; pair.direct.recordingEpoch() == 0 && i < 10000; ++i)
+                pair.render(frames);
+            CHECK(pair.direct.recordingEpoch() > 0 && pair.mixed.recordingEpoch() > 0);
+#if JUCE_MAC
+            CHECK(pair.direct.recordingEpoch() == pair.mixed.recordingEpoch());
+#endif
+            CHECK(!pair.trace.storage[pair.trace.count - 1].countIn);
+            for (int i = 0; pair.trace.storage[pair.trace.count - 1].playing && i < 10000; ++i)
+                pair.render(frames);
+            CHECK(!pair.trace.storage[pair.trace.count - 1].playing);
+            pair.directLive.recording.store(0);
+            pair.mixedLive.recording.store(0);
+            const MidiEvent start{0, 1, {0xfa}};
+            for (auto* controls : {&pair.directLive, &pair.mixedLive})
+            {
+                controls->setBinding(LiveControls::startStop, MidiTrigger{0xfa, 0});
+                controls->learning.store(1);
+                controls->handle(start);
+                CHECK(!controls->isPlaying());
+                controls->learning.store(0);
+                controls->handle(start);
+                CHECK(controls->isPlaying());
+            }
+            pair.render(frames);
+            CHECK(pair.trace.storage[0].playing && pair.trace.storage[0].transportSample == 0);
+            for (auto* controls : {&pair.directLive, &pair.mixedLive})
+            {
+                controls->setBinding(LiveControls::fill, MidiTrigger{0xb0, 17});
+                controls->handle(MidiEvent{0, 3, {0xb0, 17, 127}});
+            }
+            pair.render(1);
+            CHECK(pair.trace.storage[0].mark == Mark::immediateFill);
+
+            std::array<Arranger::ClockPoint, 1> point{};
+            Arranger::ClockTrace limited{point};
+            // Request enough unprepared frames to cross a step boundary. Trace
+            // capacity must not gate playback or alter the clock.
+            std::vector<float> longBlock(rate);
+            float* channels[] {longBlock.data()};
+            CHECK(!pair.adapter->render(pair.mixed, channels, 1, rate, {}, &limited));
+            CHECK(limited.count == 1 && limited.overflow && pair.mixedLive.isPlaying());
+            std::printf("legacy stem PCM %u/%u max abs difference %.9g\n", rate, frames, pair.peakDelta);
+        }
+
+    // Mixer chunking never divides command sampling or the clock trace.
+    LegacyPair oversized(48000, 2048);
+    oversized.command(LiveControls::intro);
+    oversized.render(2048);
+    oversized.command(LiveControls::fill);
+    oversized.render(2048);
+    CHECK(oversized.trace.storage[0].mark == Mark::immediateFill);
+}
+
+void benchmarkLegacyMixer()
+{
+    using Clock = std::chrono::steady_clock;
+    for (unsigned rate : {44100u, 48000u})
+        for (unsigned frames : {128u, 256u, 512u})
+        {
+            LegacyPair pair(rate, frames);
+            pair.command(LiveControls::intro);
+            for (const bool enhanced : {false, true})
+            {
+                constexpr std::size_t blocks = 10000, warmup = 100;
+                std::array<double, blocks> times{};
+                std::array<float, 512> left{}, right{};
+                float* outputs[] {left.data(), right.data()};
+                auto& controls = enhanced ? pair.mixedLive : pair.directLive;
+                for (std::size_t i = 0; i < blocks + warmup; ++i)
+                {
+                    if (i % 97 == 0) controls.command(LiveControls::fill);
+                    if (i % 131 == 0) controls.command(LiveControls::mainB);
+                    if (i % 157 == 0) controls.command(LiveControls::mainA);
+                    const auto start = Clock::now();
+                    if (enhanced)
+                        pair.adapter->render(pair.mixed, outputs, 2, frames, {}, &pair.mixedTrace);
+                    else
+                        pair.direct.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 2, frames, {});
+                    const auto elapsed = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+                    if (i >= warmup) times[i - warmup] = elapsed;
+                }
+                std::sort(times.begin(), times.end());
+                const double budget = 1000000.0 * frames / rate;
+                std::printf("%u/%u %s p50/p95/p99/max %.3f/%.3f/%.3f/%.3f us, overruns %zu\n",
+                    rate, frames, enhanced ? "stems+trace" : "direct", times[4999], times[9499], times[9899], times.back(),
+                    static_cast<std::size_t>(std::count_if(times.begin(), times.end(),
+                        [budget](double t) { return t > budget; })));
+            }
+        }
+}
+
 }
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && juce::String(argv[1]) == "--bench-legacy-mixer")
+    {
+        benchmarkLegacyMixer();
+        return 0;
+    }
     if (argc > 1)
         return runEngineBenchmark(argc, argv);
     trackTransactions();
+    legacyMixerMatrix();
     for (const unsigned rate : {44100u, 48000u})
         for (const unsigned frames : {64u, 128u, 256u, 512u})
             independentRouting(rate, frames);

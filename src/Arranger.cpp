@@ -5,6 +5,7 @@
 namespace
 {
 constexpr int stepsPerBar = 8;
+constexpr int ticksPerStep = StyleTimeline::ticksPerBar / stepsPerBar;
 
 float triangle(float& phase, float advance) noexcept
 {
@@ -204,6 +205,7 @@ void Arranger::audioDeviceStopped() { reset(); }
 void Arranger::enterSection(int next) noexcept
 {
     section = next;
+    ++sectionPass;
     const auto range = ranges[static_cast<std::size_t>(next)].load(std::memory_order_relaxed);
     sectionRange = { range / StyleTimeline::maxBars, range % StyleTimeline::maxBars };
     bar = sectionRange.first;
@@ -301,7 +303,7 @@ void Arranger::beginStep(int index) noexcept
     }
 }
 
-float Arranger::nextSample() noexcept
+float Arranger::nextSample(Stems* stems, int frame) noexcept
 {
     noise ^= noise << 13;
     noise ^= noise >> 17;
@@ -309,6 +311,15 @@ float Arranger::nextSample() noexcept
     const auto white = static_cast<float>(noise & 0xffffu) / 32768.0f - 1.0f;
     const auto kickLevel = envelope(kick, kickDecay);
     const auto metronome = click > 0 ? envelope(click, clickDecay) * triangle(clickPhase, clickAdvance) : 0.0f;
+    if (stems)
+    {
+        stems->drums[frame] = 0.28f * kickLevel * triangle(kickPhase, kickBaseAdvance + kickSweepAdvance * kickLevel)
+                            + white * (0.18f * envelope(snare, snareDecay) + 0.07f * envelope(hat, hatDecay));
+        stems->bass[frame] = 0.24f * (bassVoice >= 0 ? bass : envelope(bass, bassDecay)) * triangle(bassPhase, bassAdvance);
+        stems->cue[frame] = metronome;
+        return 0.0f;
+    }
+    // Keep the original arithmetic in the direct path, including contraction.
     return metronome + 0.28f * kickLevel * triangle(kickPhase, kickBaseAdvance + kickSweepAdvance * kickLevel)
          + white * (0.18f * envelope(snare, snareDecay) + 0.07f * envelope(hat, hatDecay))
          + 0.24f * (bassVoice >= 0 ? bass : envelope(bass, bassDecay)) * triangle(bassPhase, bassAdvance);
@@ -318,6 +329,36 @@ void Arranger::audioDeviceIOCallbackWithContext(const float* const*, int, float*
                                                int channels, int samples,
                                                const juce::AudioIODeviceCallbackContext& context)
 {
+    renderLegacyBlock(outputs, channels, samples, context);
+}
+
+void Arranger::traceClock(ClockTrace& trace, ClockMark mark, unsigned frame, std::uint64_t sample, int bpm) const noexcept
+{
+    if (trace.count == trace.storage.size())
+    {
+        trace.overflow = true;
+        return;
+    }
+    const bool hasBar = running && !countingIn;
+    const bool liveSection = hasBar && !renderingRecording;
+    trace.storage[trace.count++] = {mark, frame, sample, sectionPass, liveSection ? section : -1,
+        hasBar ? bar : -1, liveSection ? bar - sectionRange.first : -1, running ? step : -1, bpm,
+        running ? (step + stepPhase) * ticksPerStep : 0.0, running, renderingRecording, countingIn};
+}
+
+void Arranger::renderLegacyBlock(float* const* outputs, int channels, int samples,
+                                const juce::AudioIODeviceCallbackContext& context, ClockTrace* trace, Stems* stems) noexcept
+{
+    if (trace)
+    {
+        trace->count = 0;
+        trace->overflow = false;
+    }
+    if (samples <= 0)
+        return;
+    if (stems && (stems->drums.size() < std::size_t(samples) || stems->bass.size() < std::size_t(samples)
+                  || stems->cue.size() < std::size_t(samples)))
+        stems = nullptr; // Use the direct path when prepared storage is insufficient.
     const bool record = live.recording.load(std::memory_order_acquire) != 0;
     if (record != renderingRecording)
     {
@@ -328,9 +369,18 @@ void Arranger::audioDeviceIOCallbackWithContext(const float* const*, int, float*
     {
         if (running)
             reset();
-        for (int channel = 0; channel < channels; ++channel)
-            if (auto* output = outputs[channel])
-                std::fill_n(output, samples, 0.0f);
+        if (trace)
+            traceClock(*trace, ClockMark::blockStart, 0, transportSamples, live.bpm());
+        if (stems)
+        {
+            std::fill_n(stems->drums.begin(), samples, 0.0f);
+            std::fill_n(stems->bass.begin(), samples, 0.0f);
+            std::fill_n(stems->cue.begin(), samples, 0.0f);
+        }
+        else
+            for (int channel = 0; channel < channels; ++channel)
+                if (auto* output = outputs[channel])
+                    std::fill_n(output, samples, 0.0f);
         return;
     }
 
@@ -350,20 +400,25 @@ void Arranger::audioDeviceIOCallbackWithContext(const float* const*, int, float*
     if (!running)
     {
         running = true;
+        transportSamples = 0;
         step = 0;
         stepPhase = 0;
         if (record)
+        {
+            ++sectionPass;
             beginRecordingBar(true, outputStartMs);
+        }
         else
             beginBar(true);
         if (running)
             beginStep(step);
     }
 
-    constexpr int ticksPerStep = StyleTimeline::ticksPerBar / stepsPerBar;
+    auto mark = ClockMark::blockStart;
     if (!record && live.takeImmediateFill() && running && section != endingSection)
     {
         enterSection(fillSection);
+        mark = ClockMark::immediateFill;
         const double position = (step + stepPhase) * ticksPerStep;
         const auto& list = events[static_cast<std::size_t>(bar)];
         while (eventCursor < list.size() && list[eventCursor].tick < position)
@@ -375,15 +430,28 @@ void Arranger::audioDeviceIOCallbackWithContext(const float* const*, int, float*
         }
     }
 
-    const double stepAdvance = live.bpm() * 2.0 / (60.0 * sampleRate);
+    const int bpm = live.bpm();
+    const double stepAdvance = bpm * 2.0 / (60.0 * sampleRate);
+    if (trace)
+        traceClock(*trace, mark, 0, transportSamples, bpm);
+    int renderedFrames = running ? samples : 0;
     for (int i = 0; i < samples; ++i)
     {
         if (running && !countingIn && eventCursor < events[static_cast<std::size_t>(bar)].size())
             playRecordedEvents((step + stepPhase) * ticksPerStep);
-        const auto value = running ? nextSample() : 0.0f;
-        for (int channel = 0; channel < channels; ++channel)
-            if (auto* output = outputs[channel])
-                output[i] = value;
+        const auto value = running ? nextSample(stems, i) : 0.0f;
+        if (!stems)
+        {
+            for (int channel = 0; channel < channels; ++channel)
+                if (auto* output = outputs[channel])
+                    output[i] = value;
+        }
+        else if (!running)
+        {
+            stems->drums[i] = 0.0f;
+            stems->bass[i] = 0.0f;
+            stems->cue[i] = 0.0f;
+        }
         if (!running)
             continue;
         stepPhase += stepAdvance;
@@ -400,8 +468,13 @@ void Arranger::audioDeviceIOCallbackWithContext(const float* const*, int, float*
             }
             if (running)
                 beginStep(step);
+            else
+                renderedFrames = i + 1;
+            if (trace)
+                traceClock(*trace, ClockMark::stepBoundary, static_cast<unsigned>(i + 1), transportSamples + i + 1, bpm);
         }
     }
+    transportSamples += renderedFrames;
     const int position = running && !countingIn
         ? bar * StyleTimeline::ticksPerBar + static_cast<int>((step + stepPhase) * ticksPerStep) : -1;
     visibleTick.store(position, std::memory_order_relaxed);
