@@ -353,6 +353,15 @@ void Arranger::renderLegacyBlock(float* const* outputs, int channels, int sample
     {
         trace->count = 0;
         trace->overflow = false;
+        if (samples > 0 && !trace->chordRoots.empty() && trace->chordRoots.size() < static_cast<std::size_t>(samples))
+            trace->overflow = true;
+        if (samples > 0 && !trace->sectionTicks.empty())
+        {
+            if (trace->sectionTicks.size() < static_cast<std::size_t>(samples))
+                trace->overflow = true;
+            else
+                std::fill_n(trace->sectionTicks.begin(), samples, -1.0);
+        }
     }
     if (samples <= 0)
         return;
@@ -437,6 +446,11 @@ void Arranger::renderLegacyBlock(float* const* outputs, int channels, int sample
     int renderedFrames = running ? samples : 0;
     for (int i = 0; i < samples; ++i)
     {
+        if (trace && running && !renderingRecording && !trace->sectionTicks.empty()
+            && trace->sectionTicks.size() >= static_cast<std::size_t>(samples))
+            trace->sectionTicks[i] = (bar - sectionRange.first) * StyleTimeline::ticksPerBar + (step + stepPhase) * ticksPerStep;
+        if (trace && !trace->chordRoots.empty() && trace->chordRoots.size() >= static_cast<std::size_t>(samples))
+            trace->chordRoots[i] = live.chord.load(std::memory_order_relaxed);
         if (running && !countingIn && eventCursor < events[static_cast<std::size_t>(bar)].size())
             playRecordedEvents((step + stepPhase) * ticksPerStep);
         const auto value = running ? nextSample(stems, i) : 0.0f;

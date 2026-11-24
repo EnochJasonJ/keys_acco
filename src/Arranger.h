@@ -19,6 +19,8 @@ public:
             binding.store(-1, std::memory_order_relaxed);
     }
 
+    std::atomic<bool> waitForArrangerParts {false};
+
     int bpm() const noexcept { return tempo.load(std::memory_order_relaxed); }
 
     void setBinding(Command command, std::optional<MidiTrigger> trigger) noexcept
@@ -48,6 +50,8 @@ public:
         do
         {
             if ((previous & styleEditBit) != 0)
+                return;
+            if ((previous & playingBit) == 0 && waitForArrangerParts.load(std::memory_order_acquire))
                 return;
             if (command == startStop)
                 next = (previous & playingBit) == 0 ? playingBit : 0;
@@ -265,6 +269,8 @@ public:
         std::span<ClockPoint> storage;
         std::size_t count = 0;
         bool overflow = false;
+        std::span<double> sectionTicks {}; // Optional per-frame phase, -1 outside live sections.
+        std::span<int> chordRoots {};
     };
     struct Stems { std::span<float> drums, bass, cue; };
     void renderLegacyBlock(float* const* outputs, int channels, int frames,

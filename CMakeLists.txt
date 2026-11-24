@@ -175,7 +175,8 @@ if(KEYS_PLUGIN_HOSTING AND APPLE)
     target_sources(MidiArranger PRIVATE src/plugins/PluginRegistry.cpp src/plugins/ScannerProcess.cpp
         src/plugins/PluginLifecycle.cpp)
     if(KEYS_WEB_UI)
-        target_sources(MidiArranger PRIVATE src/CompositionHosted.cpp)
+        target_sources(MidiArranger PRIVATE src/CompositionHosted.cpp src/StyleInstrumentOwner.cpp
+            src/engine/ArrangerPartRenderer.cpp)
     endif()
     target_compile_definitions(MidiArranger PRIVATE KEYS_PLUGIN_HOSTING=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=1)
     find_library(KEYS_CORE_AUDIO_KIT CoreAudioKit REQUIRED)
@@ -204,6 +205,7 @@ if(KEYS_PLUGIN_HOSTING AND APPLE)
             juce::juce_recommended_config_flags)
         add_test(NAME KeysPluginLifecycleTests COMMAND KeysPluginLifecycleTests)
         add_executable(KeysProjectPlaybackTests tests/ProjectPlaybackTests.cpp src/ProjectPlayback.cpp
+            src/Arranger.cpp src/engine/ArrangerPartRenderer.cpp
             src/plugins/PluginLifecycle.cpp src/editing/ProjectTimeline.cpp src/editing/MidiRevisionPlayer.cpp
             src/engine/AudioEngine.cpp src/engine/RenderPlan.cpp src/project/ProjectDocument.cpp)
         target_include_directories(KeysProjectPlaybackTests PRIVATE src)

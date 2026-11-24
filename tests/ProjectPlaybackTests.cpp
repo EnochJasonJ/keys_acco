@@ -1,4 +1,6 @@
 #include "ProjectPlayback.h"
+#include "EngineTestDevice.h"
+#include "engine/ArrangerPartRenderer.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +56,8 @@ struct Observation
     juce::Optional<juce::AudioPlayHead::PositionInfo> position;
     std::uint64_t lastFrame = 0;
     double processing = 0;
+    int lastPitch = -1, releasedPitch = -1;
+    unsigned sustainResets = 0;
 };
 
 class Synth final : public juce::AudioPluginInstance
@@ -89,6 +93,7 @@ public:
             if (event.isNoteOn())
             {
                 ++stats.attacks;
+                stats.lastPitch = event.getNoteNumber();
                 level = 1;
                 if (stats.position)
                     stats.lastFrame = stats.position->getTimeInSamples().orFallback(0) + message.samplePosition;
@@ -96,8 +101,11 @@ public:
             if (event.isNoteOff())
             {
                 ++stats.releases;
+                stats.releasedPitch = event.getNoteNumber();
                 level = 0;
             }
+            if (event.isControllerOfType(64) && event.getControllerValue() == 0)
+                ++stats.sustainResets;
         }
         write(audio.getNumSamples());
         if (timed)
@@ -135,6 +143,101 @@ std::unique_ptr<plugins::HostedInstrument> instrument(unsigned rate, unsigned fr
                                                  {}, rate, frames);
     CHECK(prepared.lease);
     return std::make_unique<plugins::HostedInstrument>(std::move(prepared.lease), rate, frames);
+}
+
+void arrangerParts(unsigned rate, unsigned frames, unsigned count, bool benchmark, bool fail = false)
+{
+    LiveControls controls;
+    Arranger arranger(controls);
+    auto style = StyleTimeline::starter();
+    std::vector<Observation> observations(count);
+    std::vector<std::unique_ptr<plugins::HostedInstrument>> instruments;
+    std::vector<engine::ArrangerPartRenderer::Binding> bindings;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        StylePart part;
+        part.id = PartId{++style.parts.highWater};
+        part.name = "Fixture";
+        part.instrument = PartInstrument::hosted;
+        part.format = i % 2 ? "AU" : "VST3";
+        part.identifier = "Fixture";
+        part.pluginName = "Fixture";
+        part.length = StyleTimeline::ticksPerBar;
+        part.notes = {{1, 0, part.length, int(i + 1), 60, 100}};
+        part.events = {{2, 0, 0xb0 + int(i), 64, 127}};
+        part.chordFollow = i == 0;
+        instruments.push_back(instrument(rate, frames, i % 2 + 1, i + 1, observations[i], fail && i == 1 ? 2 : 0, benchmark));
+        bindings.push_back({part.id, instruments.back().get()});
+        style.parts.sections[mainASection].push_back(std::move(part));
+    }
+    auto timeline = Arranger::prepareTimeline(style);
+    arranger.swapTimeline(timeline);
+    auto renderer = engine::ArrangerPartRenderer::prepare(arranger, controls, style, rate, frames, bindings);
+    CHECK(renderer);
+    TestDevice device(rate, frames);
+    renderer->audioDeviceAboutToStart(&device);
+    std::array<float, 512> left{}, right{};
+    float* outputs[]{left.data(), right.data()};
+    std::array<double, 512> elapsed {};
+    const auto render = [&]
+    {
+        rendering = true;
+        renderer->audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 2, frames, {});
+        rendering = false;
+        CHECK(heapOperations == 0);
+    };
+    controls.chord.store(5);
+    controls.command(LiveControls::startStop);
+    render();
+    CHECK(observations[0].lastPitch == 65);
+    CHECK(observations[0].lastFrame == 0);
+    CHECK(observations[0].position->getIsPlaying());
+    CHECK(observations[0].position->getBpm().orFallback(0) == controls.bpm());
+    if (count > 1)
+    {
+        CHECK(observations[1].lastPitch == 60);
+        CHECK(observations[1].attacks == 1);
+        CHECK(left[frames - 1] != right[frames - 1]);
+    }
+    controls.chord.store(9);
+    if (benchmark)
+    {
+        for (auto& stats : observations) stats.processing = 0;
+        for (auto& duration : elapsed)
+        {
+            const auto start = Clock::now();
+            render();
+            duration = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+        }
+        std::sort(elapsed.begin(), elapsed.end());
+        double vendor = 0, total = 0;
+        for (const auto& stats : observations) vendor += stats.processing;
+        for (const auto duration : elapsed) total += duration;
+        std::printf("Arranger %u/%u routes=%u us p50/p95/p99/max %.2f/%.2f/%.2f/%.2f mean fixture/host %.2f/%.2f\n",
+            rate, frames, count, elapsed[255], elapsed[485], elapsed[506], elapsed.back(),
+            vendor / elapsed.size(), (total - vendor) / elapsed.size());
+    }
+    else
+    {
+        render();
+        CHECK(observations[0].calls == 2);
+        if (fail) CHECK(renderer->failed(bindings[1].id));
+        controls.command(LiveControls::fill);
+        render();
+        CHECK(observations[0].releasedPitch == 65 && observations[0].sustainResets == 1);
+        CHECK(!observations[0].position->getIsPlaying());
+        CHECK(observations[0].position->getTimeInSamples().orFallback(-1) == frames * 2);
+        for (unsigned block = 0; block < 4 * rate / frames && observations[0].attacks == 1; ++block)
+            render();
+        CHECK(observations[0].lastPitch == 69 && observations[0].attacks == 2);
+        controls.command(LiveControls::tempoUp);
+        render();
+        CHECK(observations[0].position->getBpm().orFallback(0) == controls.bpm());
+    }
+    controls.stop();
+    render();
+    CHECK(observations[0].attacks == observations[0].releases);
+    CHECK(!renderer->failed(bindings.front().id));
 }
 
 ProjectDocument project(unsigned tracks, bool dense = false)
@@ -349,6 +452,14 @@ int main(int argc, char** argv)
         bench(true);
         return 0;
     }
+    if (argc == 2 && juce::String(argv[1]) == "--arranger-bench")
+    {
+        for (unsigned count : {1u, 2u, 4u, 6u}) arrangerParts(48000, 256, count, true);
+        return 0;
+    }
+    for (unsigned rate : {44100u, 48000u})
+        for (unsigned frames : {128u, 256u, 512u}) arrangerParts(rate, frames, 2, false);
+    arrangerParts(48000, 256, 2, false, true);
     invalidSources();
     loopAndDevice();
     for (const auto rate : {44100u, 48000u})

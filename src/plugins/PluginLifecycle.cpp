@@ -1,6 +1,7 @@
 #include "PluginLifecycle.h"
 #include "PluginIdentity.h"
 #include <cmath>
+#include <deque>
 #include <stdexcept>
 
 namespace keys::plugins
@@ -50,7 +51,7 @@ PluginLoadResult prepareCreatedPlugin(std::unique_ptr<juce::AudioPluginInstance>
     }
 }
 
-void loadPlugin(PluginLoadRequest request, std::function<void(PluginLoadResult)> completion)
+static void loadPluginNow(PluginLoadRequest request, std::function<void(PluginLoadResult)> completion)
 {
     jassert(juce::MessageManager::existsAndIsCurrentThread());
     const auto rate = request.sampleRate;
@@ -115,4 +116,38 @@ void loadPlugin(PluginLoadRequest request, std::function<void(PluginLoadResult)>
             completion(prepareCreatedPlugin(std::move(instance), error, rate, frames, manager));
         });
 }
+
+namespace
+{
+struct CreationQueue
+{
+    using Completion = std::function<void(PluginLoadResult)>;
+    std::deque<std::pair<PluginLoadRequest, Completion>> pending;
+    bool busy = false;
+
+    void pump()
+    {
+        if (busy || pending.empty())
+            return;
+        busy = true;
+        auto [request, completion] = std::move(pending.front());
+        pending.pop_front();
+        loadPluginNow(std::move(request), [this, completion = std::move(completion)](PluginLoadResult result)
+        {
+            completion(std::move(result));
+            busy = false;
+            juce::MessageManager::callAsync([this] { pump(); });
+        });
+    }
+};
+}
+
+void loadPlugin(PluginLoadRequest request, std::function<void(PluginLoadResult)> completion)
+{
+    jassert(juce::MessageManager::existsAndIsCurrentThread());
+    static CreationQueue queue;
+    queue.pending.emplace_back(std::move(request), std::move(completion));
+    queue.pump();
+}
+
 }

@@ -111,7 +111,13 @@ public:
             }
         }
 
-        return process(frames);
+        return process(frames, midi);
+    }
+
+    // A prepared Arranger route owns its MIDI buffer and note ledger.
+    bool renderPreparedMidi(int frames, juce::MidiBuffer& prepared) noexcept
+    {
+        return frames > 0 && static_cast<unsigned>(frames) <= capacity && process(frames, prepared);
     }
 
     void flushAfterDetach() noexcept
@@ -121,7 +127,7 @@ public:
         // A detached one-frame flush delivers cleanup even when the device stopped.
         // Reset outside the device callback discards tails and vendor voice state.
         if (!playbackFailed())
-            process(1);
+            process(1, midi);
         try { processor().reset(); }
         catch (...) { failed.store(true, std::memory_order_relaxed); }
         generation = 0;
@@ -156,14 +162,14 @@ private:
         }
     }
 
-    bool process(int frames) noexcept
+    bool process(int frames, juce::MidiBuffer& messages) noexcept
     {
         if (playbackFailed())
             return false;
         scratch.clear(0, frames);
         // The pinned JUCE AudioBuffer uses inline pointer storage for mono/stereo views.
         juce::AudioBuffer<float> view(scratch.getArrayOfWritePointers(), channels, frames);
-        try { processor().processBlock(view, midi); }
+        try { processor().processBlock(view, messages); }
         catch (...) { failed.store(true, std::memory_order_relaxed); }
         return !playbackFailed();
     }

@@ -8,6 +8,9 @@
 #include "DeviceRender.h"
 #if KEYS_PLUGIN_HOSTING
 #include "plugins/PluginRegistry.h"
+#if KEYS_WEB_UI
+#include "StyleInstrumentOwner.h"
+#endif
 #endif
 #include <deque>
 #if KEYS_WEB_UI
@@ -127,8 +130,11 @@ public:
 class MainView final : public juce::Component, private juce::Timer, private juce::ListBoxModel
 {
 public:
-    MainView()
+    explicit MainView(bool enhancedParts)
     {
+#if !KEYS_WEB_UI || !KEYS_PLUGIN_HOSTING
+        juce::ignoreUnused(enhancedParts);
+#endif
         setLookAndFeel(&studioTheme);
         setWantsKeyboardFocus(true);
         for (std::size_t i = 0; i < actions.size(); ++i)
@@ -298,6 +304,12 @@ public:
 
 #if KEYS_WEB_UI
 #if KEYS_PLUGIN_HOSTING
+        if (enhancedParts)
+        {
+            styleInstruments = std::make_unique<keys::StyleInstrumentOwner>(deviceRender, arranger, live, style,
+                [this](const auto& format, const auto& identifier) { return plugins().descriptionFor(format, identifier); });
+            styleInstruments->setEnabled(true);
+        }
         composition.setPluginLookup([this](const auto& format, const auto& identifier)
         {
             return plugins().descriptionFor(format, identifier);
@@ -322,6 +334,9 @@ public:
 #if KEYS_WEB_UI
         composition.stop();
         webTransport.reset();
+#endif
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+        styleInstruments.reset();
 #endif
         deviceChanges = {};
         input.close();
@@ -746,6 +761,41 @@ private:
             return composition.request(request);
         if (quitting || styleDecisionPending || styleChooser)
             return keys::transportResult(false, "Finish the current file dialog first");
+#if KEYS_PLUGIN_HOSTING
+        if (type == "arrangerParts")
+        {
+            if (!styleInstruments)
+                return keys::transportResult(false, "Start with --arranger-parts to enable experimental hosted playback");
+            const auto operation = request["action"].toString();
+            if (operation == "status")
+            {
+                auto status = styleInstruments->status();
+                status.getDynamicObject()->setProperty("styleGeneration", styleGeneration);
+                return keys::transportResult(true, {}, status);
+            }
+            if (operation == "editor")
+            {
+                const auto raw = request["id"];
+                const auto id = static_cast<juce::int64>(raw);
+                if ((!raw.isInt() && !raw.isInt64()) || id <= 0 || id > std::numeric_limits<std::uint32_t>::max()
+                    || !(request["styleGeneration"].isInt() || request["styleGeneration"].isInt64())
+                    || static_cast<juce::int64>(request["styleGeneration"]) != styleGeneration)
+                    return keys::transportResult(false, "Stale style or invalid part ID");
+                const auto opened = styleInstruments->editor(PartId{static_cast<std::uint32_t>(id)});
+                if (opened.wasOk())
+                    styleDirty = true; // Vendor editors can change state without a host notification.
+                return keys::transportResult(opened.wasOk(), opened.getErrorMessage());
+            }
+            if (operation != "legacy" && operation != "enable" && operation != "retry")
+                return keys::transportResult(false, "Unknown part control");
+            if (take || !live.beginStyleEdit())
+                return keys::transportResult(false, "Stop Live Arranger first");
+            styleInstruments->setEnabled(operation != "legacy");
+            live.endStyleEdit();
+            updatePlayback();
+            return keys::transportResult(true, {}, styleInstruments->status());
+        }
+#endif
         if (type == "getState")
             return keys::transportResult(true, {}, browser.initial(webState()));
 
@@ -1247,6 +1297,10 @@ private:
 
     void confirmStyleChanges(StyleCompletion completion)
     {
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+        if (styleInstruments && styleInstruments->edited())
+            styleDirty = true;
+#endif
         if (!styleDirty)
         {
             completion(true);
@@ -1362,12 +1416,38 @@ private:
                 showStyleError(styleSaveError);
                 return false;
             }
-            if (const auto saved = keys::style::saveStyle(file, style); saved.failed())
+            auto candidate = style;
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+            if (styleInstruments)
+            {
+                try
+                {
+                    if (const auto captured = styleInstruments->capture(candidate); captured.failed())
+                    {
+                        styleSaveError = captured.getErrorMessage();
+                        showStyleError(styleSaveError);
+                        return false;
+                    }
+                }
+                catch (...)
+                {
+                    styleSaveError = "Could not capture arranger instrument state";
+                    showStyleError(styleSaveError);
+                    return false;
+                }
+            }
+#endif
+            if (const auto saved = keys::style::saveStyle(file, candidate); saved.failed())
             {
                 styleSaveError = saved.getErrorMessage();
                 showStyleError(styleSaveError);
                 return false;
             }
+            style.parts = std::move(candidate.parts);
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+            if (styleInstruments)
+                styleInstruments->markSaved();
+#endif
         }
         else
         {
@@ -1396,7 +1476,17 @@ private:
             webTransport->publishEditor(webEditorState());
 #endif
         if (!saving && style.parts.enhanced())
-            showStyleError("Enhanced arranger parts are preserved. This build plays the legacy Drums and Bass lanes.");
+        {
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+            if (styleInstruments && styleInstruments->enabled())
+            {
+                showStyleError("Preparing enhanced parts. Wait or select legacy-only playback.");
+                updatePlayback();
+            }
+            else
+#endif
+                showStyleError("Enhanced parts are preserved. Legacy Drums and Bass playback is active.");
+        }
         return true;
     }
 
@@ -1409,8 +1499,12 @@ private:
             deviceRender.setArranger(nullptr);
         arranger.swapTimeline(prepared);
         std::swap(style, next);
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+        if (styleInstruments)
+            styleInstruments->refresh();
+#endif
         if (audioReady)
-            deviceRender.setArranger(&arranger);
+            deviceRender.setArranger(arrangerEndpoint());
         live.endStyleEdit();
         return true;
     }
@@ -1497,11 +1591,15 @@ private:
     void replaceEngineStyle()
     {
         auto prepared = Arranger::prepareTimeline(style);
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+        if (styleInstruments)
+            styleInstruments->detach();
+#endif
         if (audioReady)
             deviceRender.setArranger(nullptr);
         arranger.swapTimeline(prepared);
         if (audioReady)
-            deviceRender.setArranger(&arranger);
+            deviceRender.setArranger(arrangerEndpoint());
     }
 
     void startRecording()
@@ -1523,10 +1621,14 @@ private:
         recordingRange = barSelection;
         take.emplace(recordingRange, track, live.bpm());
         recordOverflow = false;
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+        if (styleInstruments)
+            styleInstruments->detach();
+#endif
         deviceRender.setArranger(nullptr);
         arranger.prepareRecording(recordingRange, track);
         live.recording.store(1, std::memory_order_release);
-        deviceRender.setArranger(&arranger);
+        deviceRender.setArranger(arrangerEndpoint());
         updateRangeView();
         recordStatus.setText("Count-in", juce::dontSendNotification);
         updateBinding();
@@ -1615,6 +1717,15 @@ private:
         updatePlayback();
     }
 
+    juce::AudioIODeviceCallback* arrangerEndpoint() noexcept
+    {
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+        if (styleInstruments)
+            return styleInstruments->endpoint();
+#endif
+        return &arranger;
+    }
+
     bool ensureAudio()
     {
         if (audioReady)
@@ -1627,7 +1738,7 @@ private:
                 audioError = "No audio output available";
             return false;
         }
-        deviceRender.setArranger(&arranger);
+        deviceRender.setArranger(arrangerEndpoint());
         audio.addAudioCallback(&deviceRender);
         audioReady = true;
         const bool valid = deviceRender.sampleRate() > 0;
@@ -1638,6 +1749,30 @@ private:
 
     void updatePlayback()
     {
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+        if (styleInstruments && styleInstruments->enabled() && style.parts.enhanced())
+        {
+            if (!take && !quitting && !live.isPlaying())
+                ensureAudio();
+            styleInstruments->service();
+            const auto status = styleInstruments->status();
+            const auto pending = static_cast<int>(status["pending"]);
+            int unavailable = 0;
+            const auto* parts = status["parts"].getArray();
+            for (const auto& part : *parts)
+                if (part["state"].toString() == "unavailable" || part["state"].toString() == "failed")
+                    ++unavailable;
+            const auto label = pending > 0 ? juce::String(pending) + " parts pending · wait or select legacy-only playback"
+                : !static_cast<bool>(status["attached"]) ? juce::String("Enhanced playback unavailable · select legacy-only playback")
+                : unavailable ? juce::String(unavailable) + " unavailable or failed parts"
+                              : juce::String("Enhanced arranger parts ready");
+            if (label != partStatus)
+            {
+                partStatus = label;
+                showStyleError(label);
+            }
+        }
+#endif
         if (live.isPlaying() && !ensureAudio())
             live.stop();
 
@@ -1756,7 +1891,11 @@ private:
 
     void updatePlaybackTimer(bool playing, bool recording)
     {
-        if (playing || recording || activeId.isNotEmpty())
+        if (playing || recording || activeId.isNotEmpty()
+#if KEYS_WEB_UI && KEYS_PLUGIN_HOSTING
+            || (styleInstruments && styleInstruments->enabled() && style.parts.enhanced())
+#endif
+            )
         {
             if (!isTimerRunning())
                 startTimerHz(30);
@@ -2120,6 +2259,8 @@ private:
     std::unique_ptr<keys::WebTransport> webTransport;
 #if KEYS_PLUGIN_HOSTING
     std::unique_ptr<keys::plugins::PluginRegistry> pluginRegistry;
+    std::unique_ptr<keys::StyleInstrumentOwner> styleInstruments;
+    juce::String partStatus;
 #endif
     keys::Composition composition { deviceRender, live, [this] { return ensureAudio(); },
         [this](const char* event, juce::var state)
@@ -2134,10 +2275,10 @@ private:
 class MainWindow final : public juce::DocumentWindow
 {
 public:
-    explicit MainWindow(bool openReact = false) : DocumentWindow("MIDI Arranger", juce::Colour(0xff27282b), allButtons)
+    MainWindow(bool openReact, bool enhancedParts) : DocumentWindow("MIDI Arranger", juce::Colour(0xff27282b), allButtons)
     {
         setUsingNativeTitleBar(true);
-        setContentOwned(new MainView, true);
+        setContentOwned(new MainView(enhancedParts), true);
         setResizable(true, false);
         setResizeLimits(850, 630, 2000, 1400);
         centreWithSize(getWidth(), getHeight());
@@ -2170,7 +2311,7 @@ public:
     void initialise(const juce::String& arguments) override
     {
         const auto options = juce::StringArray::fromTokens(arguments, true);
-        window = std::make_unique<MainWindow>(!options.contains("--native-ui"));
+        window = std::make_unique<MainWindow>(!options.contains("--native-ui"), options.contains("--arranger-parts"));
     }
     void systemRequestedQuit() override
     {
