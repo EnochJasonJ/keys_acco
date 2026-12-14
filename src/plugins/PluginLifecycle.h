@@ -4,6 +4,20 @@
 
 namespace keys::plugins
 {
+// A hosted instrument may require fixed auxiliary stereo outputs.
+inline bool supportedInstrumentLayout(const juce::AudioPluginInstance& processor)
+{
+    const auto channels = processor.getTotalNumOutputChannels();
+    if (processor.getTotalNumInputChannels() != 0 || channels < 1 || channels > 30)
+        return false;
+    if (channels <= 2)
+        return true;
+    const auto layout = processor.getBusesLayout();
+    return layout.getMainOutputChannelSet() == juce::AudioChannelSet::stereo()
+        && std::all_of(layout.outputBuses.begin(), layout.outputBuses.end(), [](const auto& bus)
+            { return bus.isDisabled() || bus == juce::AudioChannelSet::stereo(); });
+}
+
 struct PluginIdentity
 {
     juce::String format, identifier;
@@ -17,6 +31,7 @@ struct PluginLoadRequest
     int maximumFrames = 0;
     bool instrumentOnly = false;
     juce::MemoryBlock state;
+    bool effectOnly = false;
 };
 
 enum class PluginLoadStatus { missing, creationFailed, preparationFailed, prepared };

@@ -266,6 +266,77 @@ void independentRouting(unsigned rate, unsigned frames)
     CHECK(test.render(frames) == ProcessResult::ok && test.latest().track[1].heldNotes == 0);
 }
 
+void preparedTrackInserts()
+{
+    class Insert final : public TrackInsertProcessor
+    {
+    public:
+        bool process(float* left, float* right, unsigned frames) noexcept override
+        {
+            ++calls;
+            for (unsigned i = 0; i < frames; ++i)
+            {
+                // Two noncommuting operations and an actual three-frame delay.
+                const auto dry = left[i];
+                left[i] = delay[cursor];
+                right[i] = 0.0f;
+                delay[cursor] = std::min(dry * 2.0f, 1.0f);
+                cursor = (cursor + 1) % delay.size();
+            }
+            return !fail;
+        }
+        std::array<float, 3> delay{};
+        std::size_t cursor = 0;
+        unsigned calls = 0;
+        bool fail = false;
+    } effect;
+    auto project = document();
+    project.tracks = {instrument(a, Instrument::plugin, ""), instrument(b, Instrument::plugin, "")};
+    for (auto& track : project.tracks)
+        track.instrumentSlot = PluginSlot{PluginId{static_cast<unsigned>(track.id)}, "VST3", "fixture"};
+    const std::array sources{HostedSourceLayout{a, 2}, HostedSourceLayout{b, 2}};
+    const std::array bindings{PreparedTrackInserts{a, &effect, 3}};
+    std::array<float, 64> inA{}, inB{}, zero{}, outL{}, outR{};
+    inA[5] = 0.8f;
+    inB[5] = 0.25f;
+    const std::array audio{HostedSourceBlock{a, inA, zero}, HostedSourceBlock{b, inB, zero}};
+    const std::array events{TimedEvent{2, {EventKind::chord}}, TimedEvent{7, {EventKind::chord}}};
+    PrepareOptions options;
+    options.hostedSources = sources;
+    options.trackInserts = bindings;
+    auto prepared = RenderPlan::prepare(project, options);
+    CHECK(prepared.plan && prepared.plan->latency().outputSamples == 3);
+    CHECK(prepared.plan->latency().tracks[0].compensation == 0);
+    CHECK(prepared.plan->latency().tracks[1].compensation == 3);
+    AudioEngine engine(options.sampleRate);
+    CHECK(engine.publish(prepared.plan) == PublishResult::accepted);
+    std::uint32_t failures = 0;
+    const auto process = [&] {
+        const auto before = heapOperations;
+        inCallback = true;
+        const auto result = engine.process({outL.data(), outR.data(), 64, {}, audio, {}, &failures}, events);
+        inCallback = false;
+        CHECK(result == ProcessResult::ok && heapOperations == before);
+    };
+    process();
+    CHECK(effect.calls == 1 && failures == 0);
+    CHECK(close(outL[8], 1.25f) && outL[5] == 0 && outL[11] == 0 && outR[8] == 0);
+    effect.fail = true;
+    process();
+    CHECK(effect.calls == 2 && failures == 1 && close(outL[8], 0.25f));
+
+    options.trackInserts = {};
+    auto bypassed = RenderPlan::prepare(project, options);
+    CHECK(bypassed.plan && bypassed.plan->latency().outputSamples == 0);
+    CHECK(engine.publish(bypassed.plan) == PublishResult::accepted);
+    process();
+    CHECK(effect.calls == 2 && close(outL[5], 1.05f) && outL[8] == 0);
+    CHECK(engine.collectRetired());
+    const std::array duplicate{PreparedTrackInserts{a, &effect, 3}, PreparedTrackInserts{b, &effect, 3}};
+    options.trackInserts = duplicate;
+    CHECK(!RenderPlan::prepare(project, options).plan);
+}
+
 void mixerAndLatency()
 {
     auto project = document();
@@ -798,6 +869,7 @@ int main(int argc, char** argv)
         for (const unsigned frames : {64u, 128u, 256u, 512u})
             independentRouting(rate, frames);
     mixerAndLatency();
+    preparedTrackInserts();
     drumsStayFixed();
     externalOwnership();
     saturationAndStop();

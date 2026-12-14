@@ -1,19 +1,12 @@
 #pragma once
 
+#include <functional>
+
 #include "ProjectDocument.h"
 #include <span>
 
 namespace keys::project
 {
-using NoteId = std::uint32_t;
-
-struct MidiEditTarget
-{
-    InstanceId instance {};
-    ContentId content {};
-    RevisionId revision {};
-};
-
 struct MidiEditView
 {
     MidiEditTarget target;
@@ -38,6 +31,7 @@ struct QuantizeNotes
     std::uint32_t gridTicks;
     unsigned strength = 100;
     bool quantizeLength = false;
+    unsigned swing = 0;
 };
 
 struct MidiClipboard
@@ -48,13 +42,24 @@ struct MidiClipboard
 struct PasteNotes { MidiClipboard clipboard; std::uint32_t tick; };
 using MidiEdit = std::variant<InsertNote, DeleteNotes, AdjustNotes, QuantizeNotes, PasteNotes>;
 
-enum class MidiEditStatus { applied, noChange, missingClip, notMidi, staleRevision, invalidEdit, historyConflict };
+enum class MidiEditStatus
+{
+    applied, noChange, missingClip, notMidi, staleRevision, invalidEdit, historyConflict,
+    staleProject, busy
+};
+
+struct AllocatedMidiNoteIds
+{
+    NoteId first, last; // Inclusive. IDs come from the content's edit allocator.
+};
 
 struct MidiEditResult
 {
     MidiEditStatus status;
     std::optional<MidiEditTarget> target;
     juce::String error;
+    std::optional<AllocatedMidiNoteIds> allocatedNotes = {};
+    bool refreshPreview = true;
 };
 
 // One service for the lifetime of the open document, used on its control thread.
@@ -68,9 +73,15 @@ public:
     std::optional<MidiEditView> view(InstanceId instance) const;
     MidiEditResult commit(MidiEditTarget target, std::span<const MidiEdit> gesture);
     std::optional<MidiClipboard> copy(MidiEditTarget target, std::span<const NoteId> ids) const;
+    MidiEditResult duplicate(MidiEditTarget target, std::span<const NoteId> ids, std::uint32_t grid);
     MidiEditResult makeIndependent(MidiEditTarget target, ContentId newContent);
     MidiEditResult undo();
     MidiEditResult redo();
+    // Structural authoring uses the same ordered history as note/clip edits.
+    // The owner applies and validates the delta on the control thread.
+    using StructuralEdit = std::function<juce::Result(bool forward)>;
+    void rememberStructuralEdit(StructuralEdit edit);
+    void discardRedo() noexcept { future.clear(); }
     bool canUndo() const noexcept { return !past.empty(); }
     bool canRedo() const noexcept { return !future.empty(); }
 
@@ -87,7 +98,7 @@ private:
         ContentId linked, independent;
         std::shared_ptr<const ClipRevision> original;
     };
-    using Transaction = std::variant<Change, Fork>;
+    using Transaction = std::variant<Change, Fork, StructuralEdit>;
 
     MidiEditResult checkTarget(MidiEditTarget target) const;
     MidiEditResult restore(const Transaction& transaction, bool forward);

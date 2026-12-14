@@ -57,6 +57,7 @@ struct AudioBlock
     // Nonempty channel views start at frame zero and cover exactly this block.
     std::span<const HostedSourceBlock> hosted {};
     std::span<const Stereo> trackTrim {}; // Optional dense block-local gain multipliers.
+    std::uint32_t* failedInserts = nullptr; // Optional callback-local dense route bitset.
 };
 
 enum class PostResult { accepted, queueFull };
@@ -183,6 +184,8 @@ private:
     int acquireWire(MidiPort port, const Event& event, std::uint8_t pitch) noexcept;
     std::uint8_t mappedPitch(const RenderPlan::TrackPath& path, std::uint8_t source) const noexcept;
     void render(AudioBlock block, std::uint32_t first, std::uint32_t end, MeterFrame& meter) noexcept;
+    void renderInserts(AudioBlock, MeterFrame&) noexcept;
+    void renderBuses(AudioBlock, std::uint32_t first, std::uint32_t end, MeterFrame&) noexcept;
     float instrumentSample(const RenderPlan::TrackPath& path, TrackRuntime& track) const noexcept;
 
     static_assert(std::atomic<RenderPlan*>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);

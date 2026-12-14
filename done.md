@@ -1,6 +1,8 @@
 # Keys — implemented features
 
-Current build: **v0.7.0**. Keys is a native C++20/JUCE desktop arranger built with CMake. The Apple Silicon macOS build is the tested target.
+Historical legacy milestone: **v0.7.0**. Keys is a native C++20/JUCE desktop arranger built with CMake. The Apple Silicon macOS build is the tested target.
+
+See the [current capability inventory](docs/engineering-handoff/12-PROJECT-STATE.md#capability-inventory) for later work and current evidence.
 
 ## Arrange workspace
 

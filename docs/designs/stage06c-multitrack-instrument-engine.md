@@ -1,5 +1,7 @@
 # Stage 6C multitrack instrument engine
 
+> Stage 6C design and acceptance context. See [stage history](../engineering-handoff/02-STAGE-HISTORY.md#subsequent-milestones) and [current project state](../engineering-handoff/12-PROJECT-STATE.md) for delivered and remaining scope.
+
 ## Decision and scope
 
 Build a MIDI Project transport that plays the existing Arrangement placements through independent VST3/AU instruments, built-in Bass/Drums and the existing stereo mixer. Keep selected-clip audition as a separate, mutually exclusive mode. Live Arranger retains its existing device routing and priority. Start with stopped structural edits, fixed tempo per run, note playback and a bounded prepared render topology. Stage 6D remains responsible for effect chains and plugin delay compensation. Session launches, live MIDI monitoring/routing, controller playback and chase, multiple plugin outputs, audio clips and automation require subsequent contracts.

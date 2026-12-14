@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { arrangerParts } from './compositionBridge';
 import type { ArrangerPartState } from './compositionBridge';
 import type { PartDestination } from './CompositionView';
+import { removalAction, selectedRow } from './arrangerSelection';
 
 const roots = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
 const readiness: Record<string, string> = {
@@ -9,12 +10,13 @@ const readiness: Record<string, string> = {
   failed: 'Failed', bypassed: 'Bypassed',
 };
 
-export const ArrangerPartInspector = memo(function ArrangerPartInspector({ section, label, playing, recording, styleRevision, replace }: {
-  section: number; label: string; playing: boolean; recording: boolean; styleRevision: number;
+export const ArrangerPartInspector = memo(function ArrangerPartInspector({ section, label, playing, recording, styleRevision, styleEpoch, replace, selected, onSelect }: {
+  section: number; label: string; playing: boolean; recording: boolean; styleRevision: number; styleEpoch: number;
   replace: (destination: PartDestination) => void;
+  selected?: number; onSelect: (id: number | undefined) => void;
 }) {
-  const [state, setState] = useState<ArrangerPartState>();
-  const [selected, select] = useState<number>();
+  const [snapshot, setSnapshot] = useState<{ revision: number; state: ArrangerPartState }>();
+  const state = snapshot?.revision === styleRevision && snapshot.state.styleEpoch === styleEpoch ? snapshot.state : undefined;
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const request = useRef(0);
@@ -23,33 +25,40 @@ export const ArrangerPartInspector = memo(function ArrangerPartInspector({ secti
     const update = () => {
       const sequence = ++request.current;
       void arrangerParts(section).then(next => {
-        if (request.current === sequence) setState(old =>
-          JSON.stringify(next) === JSON.stringify(old) ? old : next);
-      }).catch(reason => { if (request.current === sequence) setError(String(reason.message ?? reason)); });
+        if (request.current === sequence) setSnapshot(old =>
+          old?.revision === styleRevision && JSON.stringify(next) === JSON.stringify(old.state)
+            ? old : { revision: styleRevision, state: next });
+      }).catch(reason => {
+        if (request.current !== sequence) return;
+        setSnapshot(undefined);
+        setError(String(reason.message ?? reason));
+      });
     };
     if (!busy) update();
     const timer = !busy && (Boolean(state?.pending) || playing)
       ? window.setInterval(update, 900) : undefined;
     return () => { ++request.current; window.clearInterval(timer); };
-  }, [section, styleRevision, playing, busy, Boolean(state?.pending)]);
+  }, [section, styleRevision, styleEpoch, playing, busy, Boolean(state?.pending)]);
 
   async function change(action: string, id?: number, field?: string, value?: number | boolean) {
     if (!state || busy) return;
-    const sequence = ++request.current;
+    ++request.current;
     setBusy(true);
     setError('');
     try {
       const next = await arrangerParts(section, action, state.styleGeneration, id, field, value);
-      if (request.current >= sequence) setState(next);
+      setSnapshot({ revision: styleRevision, state: next });
     } catch (reason) {
+      setSnapshot(undefined);
       setError(String((reason as Error).message ?? reason));
     } finally {
       setBusy(false);
     }
   }
 
-  if (!state) return error ? <p role="alert">{error}</p> : null;
-  const part = state.rows.find(row => row.id === selected) ?? state.rows[0];
+  if (!state) return error ? <p role="alert">{error}</p> : <p role="status">Refreshing section parts…</p>;
+  const part = selectedRow(state.rows, selected);
+  const removal = part && removalAction(part);
   const slot = state.parts?.find(item => item.id === part?.id);
   const ready = slot ? readiness[slot.state] ?? slot.state : 'Legacy playback';
   return <section className="inspector-section part-inspector" aria-label={label + ' parts'}>
@@ -60,8 +69,11 @@ export const ArrangerPartInspector = memo(function ArrangerPartInspector({ secti
     </button>}
     {state.pending ? <p role="status">Loading {state.pending} instrument{state.pending === 1 ? '' : 's'}. Wait or play built-ins only.</p> : null}
     <label>Part
-      <select value={part?.id} onChange={event => select(Number(event.target.value))}>
-        {state.rows.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+      <select value={part?.id ?? ''} onChange={event => onSelect(event.target.value ? Number(event.target.value) : undefined)}>
+        <option value="">Select a part</option>
+        {state.rows.map(row => <option key={row.id} value={row.id}>{row.name}
+          {row.removable && row.legacyLane !== undefined ? ' · ' + (row.legacyLane === 0 ? 'Drums lane' : 'Bass lane') : ''}
+        </option>)}
       </select>
     </label>
     {part && <div key={part.id} className="part-controls">
@@ -106,7 +118,7 @@ export const ArrangerPartInspector = memo(function ArrangerPartInspector({ secti
       {part.hosted && slot && ['unavailable', 'failed', 'incompatible'].includes(slot.state) &&
         <button disabled={structural} onClick={() => void change('retry', part.id)}>Retry Instrument</button>}
       <button disabled={structural} onClick={() => replace({ section, id: part.id, generation: state.styleGeneration })}>Replace Part</button>
-      {part.removable && <button disabled={structural} onClick={() => void change('remove', part.id)}>Remove Part</button>}
+      {removal && <button disabled={structural} onClick={() => void change(removal.command, part.id)}>{removal.label}</button>}
     </div>}
     <div className="part-mix">
       <button disabled={structural || !state.canUndo} onClick={() => void change('undo')}>Undo</button>

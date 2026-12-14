@@ -1,4 +1,5 @@
 #include "plugins/PluginRegistry.h"
+#include "application/InstrumentCatalogue.h"
 #include <cstdlib>
 #include <iostream>
 #include <signal.h>
@@ -77,6 +78,14 @@ int main(int argc, char** argv)
     CHECK(validMetadata(metadata("/fixture.vst3")));
     CHECK(!validCandidate("VST3", "relative.vst3"));
     CHECK(!validCandidate("CLAP", "/fixture.vst3"));
+    const juce::String fixtureLabel = "Fixture Synth · Keys Audio · VST3";
+    const auto matches = [&fixtureLabel](const juce::String& query)
+    {
+        return keys::application::matchesInstrumentSearch(fixtureLabel,
+            juce::StringArray::fromTokens(query.trim(), true));
+    };
+    CHECK(matches("") && matches("  SYNTH vst3  ") && matches("keys fixture"));
+    CHECK(!matches("keys AU nope") && !matches("drums"));
     CHECK(!parseReply("{\"version\":2,\"ok\":true,\"items\":[],\"error\":\"\"}"));
     CHECK(!parseReply("{\"version\":1,\"ok\":true,\"items\":[],\"error\":\"\"}{}"));
     const std::pair<const char*, const char*> failures[] {

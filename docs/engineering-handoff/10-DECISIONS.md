@@ -1,17 +1,26 @@
-# Architectural decisions
+# Architecture decisions
 
-“Implemented” means **VERIFIED (source)**. Prior motivation and milestone scope are **HISTORICAL** when not explicit in the current code.
+## Decision records
 
-| Decision | Context and rationale | Consequences and current status | Evidence |
-|---|---|---|---|
-| Canonical native state | Native disk/device rules and immutable revisions need one owner | Implemented for both domains. MainView owns legacy style, Composition owns project, and React submits intent. There is no unified document or implicit save conversion | `src/Main.cpp`, `src/Composition.cpp`, `frontend/src/compositionBridge.ts` |
-| Separate project and legacy files | Existing accompaniment styles encode pattern masks and assignments with legacy semantics | Implemented. Preserve schema-1/2 read and schema-2 style writes. Project uses its own schema-1 format and extension. Conversion interfaces stay explicit | `src/StyleFile.h`, `src/project/ProjectFile.cpp`, `src/project/LegacyStyleAdapter.cpp` |
-| Immutable revisions and stable MIDI identity | A gesture or relink must not mutate data held by playback, and operations must detect stale targets | Implemented. New revision IDs for canonical edits/history, note IDs persist, and the watermark prevents reuse. History can increase file size. Undo command stack is session-local | `src/project/ProjectDocument.h`, `src/project/MidiEditService.cpp`, `src/editing/MidiRevisionPlayer.cpp` |
-| Linked vs independent clips | Reuse material across placements or scenes while allowing divergence | Implemented. Shared content heads follow linked edits. Independent instance relinks to a fresh content ID with shared immutable starting payload | `src/project/ProjectDocument.cpp`, `src/project/MidiEditService.cpp`, `src/Composition.cpp` |
-| Native sample-domain scheduling | Browser or message-thread timers cannot serve as the audio clock | Implemented separately in Arranger and clip preview. Bar-quantized hybrid model is a fixed headless proof, with no production Session integration. Browser playheads are display signals | `src/Arranger.cpp`, `src/session/MusicalClock.h`, `src/session/LaunchScheduler.cpp`, `src/editing/MidiRevisionPlayer.cpp` |
-| Prepared render plans | Validation, graph building and latency buffers cannot be rebuilt during audio processing | Implemented. The callback adopts prepared data, retains compatible voice runtime and hands old plans back to control; changing delay history remains audible-risk work | `src/engine/RenderPlan.cpp`, `src/engine/AudioEngine.cpp` |
-| Two engine paths during rollout | Preserve known legacy accompaniment while proving a more general renderer | Implemented. Legacy owns live playback. New engine runs headless and renders one selected desktop clip in preview. Full project transport is planned | `src/Main.cpp`, `src/CompositionPreview.h`, `CMakeLists.txt` |
-| React as view/controller | Keep fast pointer feedback in JS while enforcing native validation | Implemented. React owns view state and transient gesture previews; native state/epoch/revision resolves authority. Keep existing v1 commands compatible and notify with distinct events | `frontend/src/PianoEditor.tsx`, `frontend/src/CompositionView.tsx`, `src/WebTransport.h`, `src/Composition.cpp` |
-| Bounded callback and musical ownership | Real-time processing and external note cleanup cannot depend on indefinite waits or callback heap work | Implemented for the exercised headless/preview paths using fixed buffers/queues, source generations, stored emitted pitch and control-side retirement. One producer/consumer contract; physical output delivery remains unintegrated | `src/engine/AudioEngine.h`, `src/engine/AudioEngine.cpp`, `tests/EngineTests.cpp` |
-| Plugin state ahead of plugin hosting | Projects need durable identities and opaque state even if a plugin cannot load | Metadata implemented. **PLANNED** Stage 6 must define VST3/AU discovery, off-callback instantiation, editor lifecycle, latency and failure policy. Isolation strategy and supported combinations are **UNKNOWN** | `src/project/ProjectDocument.h`, `src/project/ProjectFile.cpp`, `src/engine/RenderPlan.cpp`, [Roadmap](08-ROADMAP.md) |
-| Media after MIDI composition and hosting | Approved sequencing prioritizes editing and instrument playback | Audio asset references exist. **PLANNED** reading/recording/streaming and disk/fault policy, followed by fuller UI integration | `src/project/ProjectDocument.h`, [Roadmap](08-ROADMAP.md) |
+| Record | Status | Scope |
+|---|---|---|
+| [ADR 0001](adr/0001-keys-next-direction.md) | Accepted direction | C++ ownership, SoundCraft research, KeysUI, Web UI retirement and selective JUCE replacement |
+| [ADR 0002](adr/0002-keys-next-preservation-boundaries.md) | Accepted direction | Preserve prepared render plans, note IDs, transport and Arranger scheduling, scan isolation and transitional JUCE audio/plugin ownership |
+| [ADR 0003](adr/0003-keysui-sdl-backend-proposed.md) | Accepted for opt-in macOS | SDL3 + SDL GPU for the first opt-in macOS KeysUI workspace, with existing JUCE floating plugin editors. [Qualification](architecture/keysui-backend-qualification.md) |
+| [ADR 0004](adr/0004-desktop-arrangement-playback.md) | Approved direction for Phase 05D.4 | Exclusive desktop project playback through the existing DeviceRender slot, with Live Arranger priority and quiescent hosted ownership |
+| [ADR 0005](adr/0005-prepared-track-inserts.md) | Architecture direction authorized for Phase 05F.2 | Detached ordered track inserts, prepared DSP and quiescent plugin lifetime |
+| [ADR 0006](adr/0006-isolated-plugin-hosting.md) | Approved for disconnected implementation. Production attachment requires owner approval | One independently terminable persistent JUCE worker per eligible track insert chain, a one-quantum budget and insert-only opt-in rollout |
+| Broader KeysUI platform matrix | Proposed for evaluation | Windows/Linux graphics, windowing, text/input/accessibility and vendor support need independent evidence. [Evaluation and POC](architecture/ui-technology-and-poc.md) |
+| Domain and transport integration | Proposed for evaluation | Arrangement device ownership, Session integration, physical MIDI and UI migration sequencing. [Target contracts](architecture/target.md) |
+| First shared command and SoundCraft MIDI pilot | Approved and implemented | Typed command, independent C++ arithmetic, optional controls and measured control-thread gates. [Pilot](architecture/midi-quantize-pilot.md) · [Verification](06-TESTING-AND-BENCHMARKS.md#phase-03a-and-03b-verification) |
+
+## Established code contracts
+
+- Native documents and semantic bridge commands are authoritative. Project and style files retain independent identities and explicit conversions. Stable MIDI IDs and immutable revisions protect audio readers and reject stale targets. [Project and MIDI](04-PROJECT-AND-MIDI.md)
+- Device and processor lifetimes have explicit owners. Preparing and retiring render plans and processor state occur on the control side. The legacy and prepared paths coexist during qualification. [Audio engine](03-AUDIO-ENGINE.md)
+- Plugin discovery uses an isolated helper. Loaded instruments and editors are managed in process by their document owners. Missing plugin identity and opaque state are preserved. [Architecture](01-ARCHITECTURE.md)
+- Bridge v1 uses separate document, transport and playhead snapshots. Embedded assets build with the checkout. [Frontend and bridge](05-FRONTEND-AND-BRIDGE.md)
+
+## Maintenance
+
+Write an ADR for changes to ownership, shared clocks or rendering contracts, public/persisted formats, plugin/process isolation, platform policy, dependency choices and migration gates. Use a sequential filename, decision date, status, context, options and trade-offs, decision, consequences, acceptance evidence, and supersession links when relevant. Record proposals as proposed and link their approval when accepted. Preserve superseded records and mark the successor. Link the ADR from the relevant subsystem guide and update state, roadmap or risks when its decision affects them.

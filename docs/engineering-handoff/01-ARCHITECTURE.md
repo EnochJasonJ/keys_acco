@@ -1,62 +1,66 @@
-# Architecture and runtime ownership
+# Current architecture and dependency boundaries
 
-**VERIFIED (source)** throughout this page unless explicitly tagged otherwise. See [Tests](06-TESTING-AND-BENCHMARKS.md) for execution evidence.
+Phase 00 source inspection. See [project state](12-PROJECT-STATE.md) for the checkout, [audio engine](03-AUDIO-ENGINE.md) for callback contracts and [testing](06-TESTING-AND-BENCHMARKS.md) for runtime evidence. The [Phase 02 target and module map](architecture/target.md) describes future changes and the accepted preservation boundaries.
+
+## Current KeysUI integration note
+
+The historical data flow below predates Phase 05D. The opt-in desktop target now compiles `CompositionTransport.cpp`, `ProjectPlayback.cpp` and `ProjectTimeline.cpp`. Composition owns prepared Arrangement playback and attaches it through DeviceRender's exclusive project delegate slot. Selected-clip preview and the existing Live priority remain. Session is still headless. [Desktop playback ADR](adr/0004-desktop-arrangement-playback.md) · [Current source audit and production plan](architecture/keysui-production-integration.md)
+
+## Desktop control and data flow
 
 ```mermaid
 flowchart LR
-  UI["Native JUCE MainView"]
-  Web["React WebBrowserComponent"]
-  UI --- Web
-  Web -- "legacy commands" --> Style["MainView / StyleTimeline"]
-  UI --> Style
-  MIDI["Selected JUCE MIDI input"] --> Live["LiveControls / ChordDetector"]
-  MIDI --> Monitor["Monitor and MidiTake drain"]
-  Style --> Legacy["Arranger"]
-  Live --> Legacy
-  Legacy --> Device["JUCE AudioDeviceManager"]
-  Web -- "composition actions" --> Doc["Composition / ProjectDocument"]
-  Doc --> Files["ProjectFile and MidiEditService"]
-  Doc -- "selected clip only" --> Preview["CompositionPreview"]
-  Preview --> Device
-  Headless["LaunchScheduler / SessionHandoff"] -. "test fixtures" .-> Engine["AudioEngine"]
-  Preview --> Engine
+    Web[React workspace] <-->|requests and snapshots| Bridge[WebTransport]
+    KeysUI[KeysUI opt-in MIDI Project] <-->|typed projection and commands| Comp
+    Bridge <--> Main[MainView]
+    Main <--> Style[StyleTimeline]
+    Main <--> Comp[Composition / ProjectDocument]
+    Comp --> Preview[CompositionPreview]
+    Style --> Legacy[Arranger]
+    Style --> Parts[StyleInstrumentOwner / ArrangerPartRenderer]
+    Legacy --> Parts
+    Main <--> Catalog[PluginRegistry / scanner helper]
+    Catalog --> Comp
+    Catalog --> Parts
+    Legacy --> Device[DeviceRender]
+    Parts --> Device
+    Preview --> Device
+    Device --> Output[JUCE AudioDeviceManager / device]
 ```
 
-## Process lifetime
+- [Main.cpp](../../src/Main.cpp) creates `ArrangerApplication → MainWindow → MainView`. The view owns the JUCE audio manager, native controls, input and style, and the embedded Composition and WebTransport when compiled in. It opens default stereo output lazily. Both close and OS quit go through the native style and project dirty-state handlers. Switching out of React stops preview and destroys the browser. The Composition document stays owned by MainView.
+- Opt-in macOS [KeysUI](architecture/keysui-phase-04f-implementation.md) shows a native piano roll backed by the same Composition owner. JUCE retains the AppKit pump, audio device and floating plugin editors. SDL GPU uses Metal for the roll and AppKit owns input and toolbar controls. The same project is available after returning to React.
+- [WebTransport](../../src/WebTransport.h) serves generated assets, restricts navigation and checks the outer request version/object. `MainView::handleWebRequest` validates the active view and dispatches style, transport, plugin or composition intent. [Composition](../../src/Composition.cpp) validates document epoch and edit targets, delegates canonical transactions to [MidiEditService](../../src/project/MidiEditService.cpp) and returns state. Responses and independent transport, editor, arrangement and preview events update React projections. [05 Frontend and bridge](05-FRONTEND-AND-BRIDGE.md)
+- [DeviceRender](../../src/DeviceRender.h) is the sole registered callback. It selects the current arranger endpoint or the preview while the arranger is idle. Legacy transport/recording interrupts preview. The default endpoint is the legacy [Arranger](../../src/Arranger.cpp). An eligible `--arranger-parts` run can use [ArrangerPartRenderer](../../src/engine/ArrangerPartRenderer.cpp), which obtains stems and section phase from that same arranger clock and mixes prepared parts. Composition preview runs a separate clip clock and borrows one prepared hosted processor or uses a built-in one-track RenderPlan.
+- [PluginRegistry](../../src/plugins/PluginRegistry.cpp) reads a local catalogue and scans on a worker with helper subprocesses. [PluginLifecycle](../../src/plugins/PluginLifecycle.cpp) serializes creation on the message thread. [CompositionHosted](../../src/CompositionHosted.cpp) owns processor/editor instances by Track ID. [StyleInstrumentOwner](../../src/StyleInstrumentOwner.cpp) owns separate instances by Part ID. Both validate asynchronous completion and device configuration before attachment. Saving captures opaque state via the appropriate owner into a candidate document.
+- [ProjectTimeline](../../src/editing/ProjectTimeline.cpp) compiles a separate fixed-tempo multitrack Arrangement clock. [ProjectPlayback](../../src/ProjectPlayback.cpp) feeds it into the engine and host fixtures and is built in the test target. [MusicalClock](../../src/session/MusicalClock.h), [LaunchScheduler](../../src/session/LaunchScheduler.cpp) and [SessionHandoff](../../src/engine/SessionHandoff.h) are a distinct headless Session prototype. CMake and the desktop dispatch confirm the absence of a production owner for either full-project playback route. [CMakeLists.txt](../../CMakeLists.txt)
 
-`src/Main.cpp` defines `ArrangerApplication`, `MainWindow`, and `MainView`. The app disallows multiple instances and owns one window. The window owns the view, starts React on Web-enabled builds unless passed `--native-ui`, and routes close to JUCE quit. The view owns the device manager, `LiveControls`, the legacy `Arranger`, MIDI input, settings, native components, and (when enabled) `WebTransport` and `Composition`. `setWebTransportEnabled` hides/restores the legacy controls, destroys the browser on switch, and stops preview before disengaging it. MIDI Setup is a native view. The composition document belongs to the enclosing view and survives browser toggling within the same process.
+## Thread ownership
 
-`ensureAudio` opens the default output (zero inputs, two outputs) lazily and attaches `Arranger`. A legacy style data replacement detaches the callback, rebuilds the timeline, then reattaches it. On destruction, the view stops timers, stops preview and destroys browser, disconnects MIDI/device listeners, removes the arranger callback, and closes audio. `Composition` owns its async chooser and checks a lifetime token in the completion. Read [Known issues](07-KNOWN-ISSUES.md) for dirty-quit behavior.
+| Execution context | Owned work and boundary |
+|---|---|
+| JUCE message thread | Native documents, UI, file operations, preparation and retirement, plugin creation/state/editors, bridge serialization and device lifecycle. Detach fences precede retirement of borrowed render objects |
+| MIDI input callback | Raw MIDI and physical key/chord state in MidiInput/LiveControls. Atomic commands and bounded FIFO cross into the renderer and message-thread monitor/recorder |
+| Audio device callback | Exactly one selected domain renders. Reads prepared objects, consumes bounded commands and publishes status/position. JUCE holds its outer callback lock. Device epoch tracks configuration including same-format restarts |
+| Registry worker and helper processes | Enumeration, vendor scan and cache updates. Mutex protects control-side catalogue state, with pipe protocol, limits, timeouts and cancellation at the subprocess boundary |
+| WebView JavaScript | React selection, viewport, and transient gesture state plus native projections. The message thread owns durable edits and admission checks |
 
-## Threads and boundaries
+## Framework dependency assessment
 
-| Owner | Owns or performs | Interface crossing |
+| Dependency | Representative modules and evidence | Implication |
 |---|---|---|
-| JUCE message thread | MainView, file dialogs, property settings, style changes, project edits/validation, render preparation and retirement, native functions, snapshot serialization | Atomic commands and status, fixed FIFOs, prepared render/revision objects |
-| JUCE MIDI input callback | Raw incoming messages, physical key state and chord recognition, matching MIDI transport/learn state | `LiveControls` atomic values and bounded monitor queue. UI timer drains for display and take capture |
-| Legacy audio callback | Sample clock, section transitions, built-in synth, metronome, recording epoch/stop and playhead | Reads commands and prepared style. Reports sample-domain positions and timing via atomics |
-| Preview audio callback | Chunks output, schedules prepared clip events, runs `AudioEngine::process` | Control publishes prepared clips. Callback owner retires them. A separate 30 Hz composition timer reclaims and emits playhead ticks only during preview |
-| WKWebView/browser JS | React view, selection, tool/grid state, viewport canvas and gesture previews | Asynchronous `keysRequest(1, payload)`, native events, canonical project state snapshots |
+| Standard C++ | [MusicalClock](../../src/session/MusicalClock.h), [LaunchScheduler](../../src/session/LaunchScheduler.h), [ChordDetector](../../src/ChordDetector.h), [StyleTimeline](../../src/StyleTimeline.h), [StyleParts](../../src/StyleParts.h), [ProjectQuit](../../src/ProjectQuit.h) | Strong candidates for reuse without a framework adapter. Scheduler data is a bounded prototype |
+| JUCE core utilities | [ProjectDocument](../../src/project/ProjectDocument.h), [ProjectFile](../../src/project/ProjectFile.cpp), [MidiEditService](../../src/project/MidiEditService.h), style codecs, [PluginRegistry](../../src/plugins/PluginRegistry.h) | Domain signatures expose String, Result, File, var and MemoryBlock. Core decoupling would change contracts as well as includes |
+| Device-independent render API with transitive JUCE core | [RenderPlan](../../src/engine/RenderPlan.h), [AudioEngine](../../src/engine/AudioEngine.h), [MidiRevisionPlayer](../../src/editing/MidiRevisionPlayer.h), ProjectTimeline and TrackEdits | AudioEngine processes spans and typed events with no JUCE device or GUI dependency in its render API. Its headers reach ProjectDocument through RenderPlan. Schedulers/event consumers share engine types |
+| JUCE audio infrastructure | MidiInput, Arranger, DeviceRender, CompositionPreview, ProjectPlayback, ArrangerPartRenderer, HostedInstrument and PluginLifecycle | AudioDeviceManager and callback types, MIDI buffers, processor and host/playhead contracts. Host/editor modules also span JUCE UI |
+| JUCE UI infrastructure | MainView, MappingKeyboard, TimelineGrid, PianoRoll, Composition file dialogs, native hosted editor windows, WebTransport | Native fallback and vendor editors need a distinct lifecycle and UI migration strategy |
+| React and WebView bridge | [frontend/src](../../frontend/src/), WebTransport and Main/Composition request adapters | Node/npm and Vite build embedded assets. JS depends on JUCE native integration for commands. The core render entry points operate independently of browser execution |
+| Platform-specific integration | [ScannerProcess](../../src/plugins/ScannerProcess.cpp) uses POSIX process/pipe APIs and Darwin `_NSGetEnviron`. [Arranger](../../src/Arranger.cpp#L399) has a macOS host timestamp branch. CMake gates AU/VST3 hosting on Apple and links CoreAudioKit. The embedded Apple build uses JUCE's WebKit path | A platform adapter boundary is needed before portable hosting or device replacement. See the tested configurations in [06 Testing](06-TESTING-AND-BENCHMARKS.md) |
 
-Legacy audio, MIDI input and composition playback use separate state. The preview attaches a distinct callback to the same device manager and checks the legacy transport and recording flags. `Composition::play` rejects preview while those are active. The preview callback silences itself if the legacy path starts, and composition removes it on the control side. Legacy accompaniment stays on `Arranger`.
+## Coupling and duplicated representations
 
-## Document and scheduler domains
-
-| Domain | Canonical state | Output |
-|---|---|---|
-| Legacy style | `StyleTimeline` in MainView, `.keysstyle`, `LiveControls` for runtime | Legacy two-lane accompaniment and MIDI takes |
-| MIDI Project | `Composition::document`, `ProjectDocument`, schema-1 `.keysproject`; one `MidiEditService` for the open document | Testable immutable revisions, visible editing state and selected-clip preview |
-| Hybrid scheduling | Fixed Stage 1 fixture, separate from the composition project and live arranger | `LaunchScheduler::snapshot` and `BlockBoundary`, then test `SessionHandoff` generation events |
-| Multitrack rendering primitive | `RenderPlan` from a project and `AudioEngine` runtime indexed by track IDs | Production use is scoped to the preview plan. Multitrack routing, mixer and external queues are exercised by tests |
-
-The renderer consumes note events. Its track/bus graph does not traverse Arrangement, choose Session slots, or load media. `MidiRevisionPlayer` is a fixed-tempo clip player with its own audition clock, separate from `MusicalClock` in the test scheduler.
-
-## Architectural constraints
-
-- Keep device callback work bounded. Persistence, UI, plugin loading and plan building belong on control threads.
-- Use the declared single producer/consumer contracts. Multiple producers need a separate control-side fan-in.
-- Preserve clip and source identity through UI and audio handoff. Source replacement must release the preceding generation before new note-ons at the same frame.
-- React presents canonical data and submits validated commands. Files and device control are native. Playhead events exclude clip data.
-- Preserve separate legacy and project formats and mode behavior during future integration. Keep both regression paths.
-
-See [Audio engine](03-AUDIO-ENGINE.md), [Project and MIDI](04-PROJECT-AND-MIDI.md) and [Frontend protocol](05-FRONTEND-AND-BRIDGE.md).
+- A first-party quoted-include scan of 64 C++ files in `src/` resolved 96 local include edges and found zero cycles. This is a file-include check. The apparent interaction loop between MainView and Composition uses an injected assignment callback. Track/preset data flows one way into a style snapshot, with separate validation and save ownership.
+- [Main.cpp](../../src/Main.cpp) concentrates device lifetime, legacy UI, persistence prompts, bridge routing, plugin lookup and part coordination. [Composition.h](../../src/Composition.h) combines JUCE dialogs, document service and audio delegation. A UI replacement has to recover these service boundaries. [HostedInstrument](../../src/plugins/HostedInstrument.h) combines MIDI packaging, audio processing and editor creation, tightening the UI/host boundary.
+- [ProjectDocument](../../src/project/ProjectDocument.h) includes legacy StyleTimeline for compatibility. RenderPlan's dependency on ProjectDocument places persistence-facing types in otherwise device-independent rendering interfaces. [ArrangerPartRenderer](../../src/engine/ArrangerPartRenderer.cpp) includes the style codec header for shared limits/validation.
+- Style and project are intentionally separate authorities. A copied part and preset are durable snapshots. React also holds lightweight arrangement part rows and a separate inspector status snapshot. The current local projection checks style epoch, revision and Part ID. Changes should preserve one canonical native identity, distinguish recording arm from edit selection and avoid stale-action drift. The legacy and project readouts have separate bridge state because their documents and clocks differ.
+- Legacy accompaniment, selected-clip preview, detached Arrangement and headless Session have distinct scheduling and ownership. Sharing event/timing utilities may be worthwhile after parity is established. The stable boundaries for such work are documented in [03 Audio engine](03-AUDIO-ENGINE.md) and the risks in [07 Known issues](07-KNOWN-ISSUES.md).

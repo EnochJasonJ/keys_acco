@@ -34,6 +34,20 @@ public:
         unsigned rate = 0, frames = 0, epoch = 0;
         bool operator==(const Configuration&) const = default;
     };
+    // Control-only admission. Test the device and live state under the
+    // existing JUCE callback lock before borrowing a prepared delegate.
+    bool attachArrangement(juce::AudioIODeviceCallback& prepared, Configuration expected)
+    {
+        const juce::ScopedLock guard(lock);
+        if (!device || preview || legacyActive() || configuration() != expected)
+            return false;
+        if (arranger)
+            arranger->audioDeviceStopped();
+        previewInterrupted = false;
+        setWhileLocked(preview, &prepared);
+        return true;
+    }
+
     Configuration configuration() const noexcept
     {
         const auto value = config.load(std::memory_order_acquire);

@@ -1,4 +1,5 @@
 #include "ProjectDocument.h"
+#include "diagnostics/MidiEditTiming.h"
 #include <cmath>
 #include <set>
 
@@ -22,24 +23,49 @@ bool fits(const ClipInstance& instance, const ClipRevision& revision) noexcept
         && instance.length <= revision.length - instance.offset;
 }
 
-bool validMidi(const MidiSource& midi, std::uint32_t length)
+std::optional<std::uint32_t> validatedMidiWatermark(const MidiSource& midi, std::uint32_t length)
 {
-    std::set<std::uint32_t> ids;
+    const editing::EditTimer timing(editing::EditStage::validation);
+    std::uint32_t previous = 0, highest = 0;
+    bool increasing = true;
+    const auto visitId = [&](std::uint32_t id)
+    {
+        if (id == 0 || id == previous)
+            return false;
+        increasing &= previous < id;
+        previous = id;
+        highest = std::max(highest, id);
+        return true;
+    };
     for (const auto& note : midi.notes)
-        if (note.id == 0 || !ids.insert(note.id).second || note.tick >= length || note.length == 0
+        if (!visitId(note.id) || note.tick >= length || note.length == 0
             || note.length > length - note.tick || note.channel < 1 || note.channel > 16
             || note.pitch < 0 || note.pitch > 127 || note.velocity < 1 || note.velocity > 127)
-            return false;
+            return {};
     for (const auto& event : midi.events)
     {
         const auto type = event.status & 0xf0;
-        if (event.id == 0 || !ids.insert(event.id).second || event.tick >= length
+        if (!visitId(event.id) || event.tick >= length
             || event.status < 0xa0 || event.status > 0xef || event.data1 < 0 || event.data1 > 127
             || event.data2 < 0 || event.data2 > 127
             || ((type == 0xc0 || type == 0xd0) && event.data2 != 0))
-            return false;
+            return {};
     }
-    return true;
+    if (!increasing)
+    {
+        // Older files and mixed notes/channel events can have arbitrary ID
+        // order. Check exact uniqueness without changing either event stream.
+        std::vector<std::uint32_t> ids;
+        ids.reserve(midi.notes.size() + midi.events.size());
+        for (const auto& note : midi.notes)
+            ids.push_back(note.id);
+        for (const auto& event : midi.events)
+            ids.push_back(event.id);
+        std::sort(ids.begin(), ids.end());
+        if (std::adjacent_find(ids.begin(), ids.end()) != ids.end())
+            return {};
+    }
+    return highest;
 }
 
 template <typename Enum>
@@ -138,9 +164,10 @@ juce::Result ClipLibrary::appendRevision(ContentId id, std::shared_ptr<const Cli
     auto watermark = content->midiIdHighWater;
     if (const auto* midi = std::get_if<MidiSource>(revision->data.get()))
     {
-        if (!validMidi(*midi, revision->length))
+        const auto highest = validatedMidiWatermark(*midi, revision->length);
+        if (!highest)
             return juce::Result::fail("Invalid MIDI event in clip revision");
-        watermark = std::max(midiIdHighWater(id), maxMidiId(*midi));
+        watermark = std::max(midiIdHighWater(id), *highest);
     }
     content->revisions.push_back(revision);
     content->current = revision->id;
@@ -223,8 +250,8 @@ juce::Result ProjectDocument::validate() const
                 return Result::fail("Invalid clip revision ID, length or source kind");
             if (const auto* midi = std::get_if<MidiSource>(revision->data.get()))
             {
-                if (!validMidi(*midi, revision->length)
-                    || (content.midiIdHighWater != 0 && maxMidiId(*midi) > content.midiIdHighWater))
+                const auto highest = validatedMidiWatermark(*midi, revision->length);
+                if (!highest || (content.midiIdHighWater != 0 && *highest > content.midiIdHighWater))
                     return Result::fail("Invalid MIDI event in clip revision");
             }
             else if (const auto* audio = std::get_if<AudioSource>(revision->data.get()))

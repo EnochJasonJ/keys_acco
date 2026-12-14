@@ -88,6 +88,21 @@ PlanPreparation RenderPlan::prepare(const project::ProjectDocument& document, co
                 [&](const auto& previous) { return previous.track == source.track; }))
             return {{}, "Invalid or duplicate hosted source layout"};
     }
+    if (options.trackInserts.size() > document.tracks.size())
+        return {{}, "Too many prepared track insert chains"};
+    for (std::size_t i = 0; i < options.trackInserts.size(); ++i)
+    {
+        const auto& insert = options.trackInserts[i];
+        const auto* track = findById(document.tracks, insert.track);
+        if (!track || track->kind != TrackKind::midi || !insert.processor || insert.intrinsicLatency > maxLatency
+            || (track->instrument != Instrument::bass && track->instrument != Instrument::drums
+                && track->instrument != Instrument::plugin)
+            || std::any_of(options.trackInserts.begin(), options.trackInserts.begin() + i,
+                [&](const auto& previous) { return previous.track == insert.track || previous.processor == insert.processor; })
+            || std::any_of(options.testTrackLatency.begin(), options.testTrackLatency.end(),
+                [&](const auto& test) { return test.track == insert.track; }))
+            return {{}, "Invalid, over-budget or duplicate prepared track inserts"};
+    }
 
     for (std::size_t i = 0; i < options.midiPorts.size(); ++i)
     {
@@ -185,10 +200,19 @@ PlanPreparation RenderPlan::prepare(const project::ProjectDocument& document, co
         plan->tracks.push_back({track->id, track->instrument, track->chord, in, out, track->midiChannel,
                                track->kind == TrackKind::audio ? track->audioInput - 1 : -1,
                                track->kind == TrackKind::audio ? track->audioChannels : 0,
-                               busIndex(track->output), monitor, !muted && (!anySolo || soloed), channels, gain, {}});
+                               busIndex(track->output), monitor, !muted && (!anySolo || soloed), channels, gain, {}, nullptr, {}});
         for (const auto delay : options.testTrackLatency)
             if (delay.track == track->id)
                 plan->latencyPlan.tracks[index].intrinsic = delay.samples;
+        const auto insert = std::ranges::find(options.trackInserts, track->id, &PreparedTrackInserts::track);
+        if (insert != options.trackInserts.end())
+        {
+            auto& path = plan->tracks.back();
+            path.inserts = insert->processor;
+            path.insertScratch.resize(std::size_t{2} * options.blockCapacity);
+            plan->latencyPlan.tracks[index].intrinsic = insert->intrinsicLatency;
+            plan->hasTrackInserts = true;
+        }
     }
 
     // The topological bus order is upstream first. Delay shorter inputs to the
@@ -215,7 +239,7 @@ PlanPreparation RenderPlan::prepare(const project::ProjectDocument& document, co
     {
         const auto total = arrival[plan->tracks[i].bus];
         latency.tracks[i].compensation = total - latency.tracks[i].intrinsic;
-        plan->tracks[i].delay.samples.resize(total);
+        plan->tracks[i].delay.samples.resize(plan->tracks[i].inserts ? latency.tracks[i].compensation : total);
     }
     for (std::size_t i = 0; i < plan->buses.size(); ++i)
     {

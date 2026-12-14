@@ -1,6 +1,6 @@
 # MIDI Arranger
 
-A native C++20/JUCE desktop prototype with MIDI Learn and live accompaniment. macOS is the first supported build and test platform.
+Keys is a C++20/JUCE desktop MIDI arranger with live accompaniment, MIDI Learn and a separate MIDI Project workspace. macOS is the exercised desktop target. The [engineering handoff](docs/engineering-handoff/00-START-HERE.md) covers architecture, current capabilities and verification.
 
 ## Build on macOS
 
@@ -31,7 +31,7 @@ Full Keyboard recognises major and minor triads, dominant sevenths, minor sevent
 
 The MIDI callback updates fixed-size note state and publishes the detected chord and mapped transport commands through lock-free atomics. The independent audio callback schedules the loop by sample count. Device setup, monitoring, display, and settings run off the audio thread. The monitor drains its own bounded queue at 30 Hz and stores the latest 256 events. Audio output opens on the first Play request.
 
-Intro and Ending each run for one bar. The latest queued section takes precedence over a plain Main change. Fill starts on the next audio callback without resetting the beat. It plays until the next downbeat, where an already queued Intro, Break, or Ending takes precedence over the selected Main variation. Ending finishes playback and clears pending sections.
+The starter Intro and Ending each run for one bar. Assigned styles can use longer ranges. The latest queued section takes precedence over a plain Main change. Fill starts on the next audio callback without resetting the beat. The starter Fill plays until the next downbeat, where an already queued Intro, Break, or Ending takes precedence over the selected Main variation. Ending finishes playback and clears pending sections.
 
 ## Review saved mappings
 
@@ -61,7 +61,7 @@ Select an action, click **Set laptop shortcut**, then press an unmodified letter
 
 The **Style timeline** starts with seven bars of drum and bass patterns. Drag across the bars or choose **From** and **To**, choose an arranger section, and click **Assign bars**. The outline shows the source bar playing live. You can reuse the same source bars in several sections. **Save style** saves the timeline and all section assignments to a local `.keysstyle` file. **Open style** loads a saved file while transport is stopped.
 
-Main variations loop their assigned range and can switch on the next downbeat. Intro, Break, and Fill play their assigned range once. Fill enters the first assigned bar at the current beat position and plays any remaining bars before handing off. Ending plays its assigned range and stops. Assignments take effect the next time a section starts or loops. The style file supports up to 64 bars with two tracks in 4/4. The starter patterns use an eighth-note grid, and recorded notes keep their timing within each bar. MIDI import, note editing, and instrument plug-ins are later milestones.
+Main variations loop their assigned range and can switch on the next downbeat. Intro, Break, and Fill play their assigned range once. Fill enters the first assigned bar at the current beat position and plays any remaining bars before handing off. Ending plays its assigned range and stops. Assignments take effect the next time a section starts or loops. Legacy patterns support up to 64 bars with Drums and Bass lanes in 4/4. The starter patterns use an eighth-note grid, and recorded notes keep their timing within each bar. Enhanced style files can also carry standalone section parts.
 
 ## Record MIDI in Keys
 
@@ -81,6 +81,6 @@ On the React-enabled build, Keys opens in **React Arrange**. It shares the curre
 
 React Arrange supports track arming, recording and count-in, range selection, section assignment, overlapping markers, real MIDI clips, adding bars, opening and saving styles, zoom, and a read-only piano roll. The horizontal scroll surface is shared by the timeline and editor. The web playhead follows bar and beat notifications from the native engine.
 
-The JUCE native function `keysRequest(1, request)` accepts `getState`, `command` (one of the existing ten arranger actions), and `shortcut` (an ASCII key code and a repeat flag). The function replies with `{ ok, state? , error? }`. A successful `getState` includes the versioned transport snapshot. The `keys.transport.v1` event publishes changed snapshots with a monotonic revision, BPM, bar/beat, play and record status, active/selected/queued sections, errors, and shortcut assignments. Transport snapshots exclude track data, style content, and incoming MIDI events. `getArrangement` returns the initial style and editor metadata. `keys.arrangement.v1` carries style data only after the project changes, and `keys.editor.v1` carries small changes such as range, armed track, and file status. Arrangement requests use the same versioned function and native file dialogs. The existing message-thread timer observes native state changes, and idle with no selected input requires no timer. Closing React destroys the browser session.
+Open **MIDI Project** in the embedded workspace to create tracks and clips, edit notes, audition a selected clip and save a separate `.keysproject`. macOS hosting builds can discover and audition installed VST3 and Audio Unit instruments. Experimental hosted Live Arranger playback requires `--arranger-parts`. See the [capability inventory](docs/engineering-handoff/12-PROJECT-STATE.md#capability-inventory) for its current verification scope.
 
-JUCE serves the embedded assets from its resource-provider origin. The WebView restricts navigation to its own document and registers the bridge only for the bundled frontend. Bridge commands use the same C++ handlers as the native buttons. The audio callback, MIDI callback, and scheduler remain independent of the browser.
+[Frontend and bridge](docs/engineering-handoff/05-FRONTEND-AND-BRIDGE.md) documents the versioned native API and events.

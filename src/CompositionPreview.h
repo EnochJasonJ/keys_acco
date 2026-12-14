@@ -1,8 +1,11 @@
 #pragma once
 
+#include "diagnostics/MidiEditTiming.h"
+
 #include "Arranger.h"
 #include "editing/MidiRevisionPlayer.h"
 #if KEYS_PLUGIN_HOSTING
+#include "plugins/HostedEffect.h"
 #include "plugins/HostedInstrument.h"
 #endif
 
@@ -24,6 +27,18 @@ public:
         hosted = &instrument;
         hostedGain = gain;
     }
+    void useEffects(plugins::EffectChain chain, unsigned maximumFrames)
+    {
+        if (chain.empty())
+            return;
+        effects = std::move(chain);
+        effectCapacity = maximumFrames;
+        effectScratch.resize(2 * engine::maxFrames);
+        drainRemaining = effects.latencySamples() + effects.tailSamples();
+    }
+
+    ~CompositionPreview() override { effects.resetAfterDetach(); }
+    bool effectFailed() const noexcept { return failedEffect.load(std::memory_order_relaxed); }
 #endif
 
     bool prepare(const project::ProjectDocument& document, project::InstanceId instance,
@@ -52,7 +67,11 @@ public:
         render.tracks.push_back(track);
         engine::PrepareOptions options;
         options.sampleRate = sampleRate;
-        auto plan = engine::RenderPlan::prepare(render, options);
+        auto plan = [&]
+        {
+            const editing::EditTimer timing(editing::EditStage::plan);
+            return engine::RenderPlan::prepare(render, options);
+        }();
         auto notes = editing::PreparedMidiClip::prepare(document, instance);
         if (!plan.plan || !notes)
         {
@@ -79,6 +98,18 @@ public:
         elapsed = 0;
         tick.store(0, std::memory_order_relaxed);
 #if KEYS_PLUGIN_HOSTING
+        if (!effects.empty())
+        {
+            const auto valid = !effectsStarted && device
+                && static_cast<unsigned>(std::lround(device->getCurrentSampleRate())) == sampleRate
+                && static_cast<unsigned>(device->getCurrentBufferSizeSamples()) == effectCapacity;
+            effectsStarted = true;
+            if (!valid)
+            {
+                running.store(false, std::memory_order_release);
+                return;
+            }
+        }
         if (hosted)
         {
             const auto deviceRate = device ? static_cast<unsigned>(std::lround(device->getCurrentSampleRate())) : 0;
@@ -130,12 +161,72 @@ public:
 #if KEYS_PLUGIN_HOSTING
             if (hosted)
                 capacity = static_cast<int>(hosted->maximumFrames());
+            if (!effects.empty())
+                capacity = std::min(capacity, static_cast<int>(effectCapacity));
 #endif
-            const auto size = std::min(frames - at, capacity);
+            auto size = std::min(frames - at, capacity);
             const auto output = [&](int channel) -> float*
             {
                 return channels > channel && outputs[channel] ? outputs[channel] + at : nullptr;
             };
+#if KEYS_PLUGIN_HOSTING
+            if (!effects.empty())
+            {
+                auto* left = effectScratch.data();
+                auto* right = left + engine::maxFrames;
+                const bool tailOnly = !player.playing();
+                if (tailOnly)
+                {
+                    size = std::min(size, static_cast<int>(drainRemaining));
+                    if (size == 0)
+                    {
+                        for (int channel = 0; channel < std::min(channels, 2); ++channel)
+                            if (auto* out = output(channel))
+                                std::fill_n(out, frames - at, 0.0f);
+                        break;
+                    }
+                    std::fill_n(left, size, 0.0f);
+                    std::fill_n(right, size, 0.0f);
+                    drainRemaining -= static_cast<unsigned>(size);
+                }
+                else
+                {
+                    player.render(static_cast<unsigned>(size), block);
+                    if (hosted)
+                    {
+                        if (!hosted->render(left, right, size, block, 1.0f))
+                        {
+                            for (int channel = 0; channel < std::min(channels, 2); ++channel)
+                                if (auto* out = output(channel))
+                                    std::fill_n(out, frames - at, 0.0f);
+                            running.store(false, std::memory_order_release);
+                            return;
+                        }
+                    }
+                    else
+                        engine.process({left, right, static_cast<unsigned>(size)}, block.events());
+                }
+                if (!effects.process(left, right, static_cast<unsigned>(size)))
+                {
+                    failedEffect.store(true, std::memory_order_relaxed);
+                    for (int channel = 0; channel < std::min(channels, 2); ++channel)
+                        if (auto* out = output(channel))
+                            std::fill_n(out, frames - at, 0.0f);
+                    running.store(false, std::memory_order_release);
+                    return;
+                }
+                const auto gain = hosted ? hostedGain : 1.0f;
+                for (int channel = 0; channel < std::min(channels, 2); ++channel)
+                    if (auto* out = output(channel))
+                    {
+                        const auto* in = channel == 0 ? left : right;
+                        for (int frame = 0; frame < size; ++frame)
+                            out[frame] = gain * in[frame];
+                    }
+                at += size;
+                continue;
+            }
+#endif
             player.render(static_cast<unsigned>(size), block);
 #if KEYS_PLUGIN_HOSTING
             if (hosted)
@@ -158,7 +249,11 @@ public:
         const auto position = elapsed * ticksPerMinute / (60ull * sampleRate);
         tick.store(static_cast<unsigned>(looping ? position % length : std::min(position, std::uint64_t{length})),
                    std::memory_order_relaxed);
-        if (!player.playing())
+        if (!player.playing()
+#if KEYS_PLUGIN_HOSTING
+            && drainRemaining == 0
+#endif
+        )
             running.store(false, std::memory_order_release);
     }
 
@@ -168,6 +263,11 @@ public:
 private:
 #if KEYS_PLUGIN_HOSTING
     plugins::HostedInstrument* hosted = nullptr;
+    plugins::EffectChain effects;
+    std::vector<float> effectScratch;
+    unsigned drainRemaining = 0, effectCapacity = 0;
+    std::atomic<bool> failedEffect {false};
+    bool effectsStarted = false;
     float hostedGain = 1.0f;
     bool hostedStarted = false;
 #endif

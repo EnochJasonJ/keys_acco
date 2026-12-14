@@ -1,6 +1,6 @@
-# Stages 1–5 and recovery points
+# Stage history and recovery points
 
-File and integration lists below are **VERIFIED (source/Git)**. Objectives, original runs and benchmark numbers are **HISTORICAL** unless identified in [the current verification log](06-TESTING-AND-BENCHMARKS.md). Reported stage completion applies to each stage’s implemented scope.
+These are historical milestones with their delivery scope. Use [Project state](12-PROJECT-STATE.md) for current capabilities, checkout and open work. Original measurements appear in the dated audits and [Testing and benchmarks](06-TESTING-AND-BENCHMARKS.md).
 
 ## Stage 1 — Hybrid launch scheduler
 
@@ -19,7 +19,7 @@ File and integration lists below are **VERIFIED (source/Git)**. Objectives, orig
 - **Added:** `src/project/{ProjectDocument,ProjectFile,LegacyStyleAdapter}.{h,cpp}`, `tests/ProjectSchedulerFixture.{h,cpp}`, `tests/ProjectTests.cpp`. Braces here enumerate real files.
 - **Modified:** `CMakeLists.txt`.
 - **Integration/limits at delivery:** Headless API. Fixture compiles two selected bar-quantized Main scenes for two MIDI tracks. Legacy parity reconstructs a timeline for the *same* legacy arranger. No user-facing file operation at delivery. Stage 5 subsequently wired project files into the desktop. Generalized scheduling, plugin hosting and media were deferred.
-- **Tests/performance:** Schema 1/2, reference validation, immutable/linked revisions, explicit slots, project round-trip and exact before/after compatibility traces. Reported 4-/32-track project freeze costs 0.58/6.43 ms with shared MIDI payloads. Details in [benchmarks](06-TESTING-AND-BENCHMARKS.md).
+- **Tests/performance:** Schema 1/2, reference validation, immutable/linked revisions, explicit slots, project round-trip and exact before/after compatibility traces. Details in [benchmarks](06-TESTING-AND-BENCHMARKS.md).
 - **Rollback point:** `checkpoint/stage2-pre-project` (`08d976f`).
 
 ## Stage 3 — Dynamic tracks and native mixer
@@ -29,7 +29,7 @@ File and integration lists below are **VERIFIED (source/Git)**. Objectives, orig
 - **Added:** `src/engine/{AudioEngine,RenderPlan,TrackEdits}.{h,cpp}`, `src/engine/SessionHandoff.h`, `tests/EngineTests.cpp`, `tests/EngineBenchmark.cpp`.
 - **Modified:** `CMakeLists.txt`, `src/project/ProjectDocument.h`, `src/project/ProjectDocument.cpp`, `src/project/ProjectFile.cpp`. Added monitor/arm fields and identity high-water marks with defaults for older schema-1 files.
 - **Integration/limits at delivery:** Test-only engine target. Stage 5 later reused the engine for a one-track preview, while the desktop still leaves multitrack playback, physical routing and live arranger integration open. Plan swaps preserve compatible voice state and reset delay history. Plugin slots remain metadata.
-- **Tests/performance:** Routing matrix, gain/pan, mute/solo, latency alignment, shared note cleanup, stop under pressure, 300 concurrent plan transfers, no observed C++ allocations/frees, ASan/UBSan. 32-track active p99 was 164.17 µs at 48 kHz/256 frames with zero observed overruns in the paced run.
+- **Tests/performance:** Routing matrix, gain/pan, mute/solo, latency alignment, shared note cleanup, stop under pressure, 300 concurrent plan transfers, no observed C++ allocations/frees, ASan/UBSan.
 - **Rollback point:** `checkpoint/stage3-pre-engine` (`9b2b327`).
 
 ## Stage 4 — Native MIDI editing and revision playback
@@ -39,7 +39,7 @@ File and integration lists below are **VERIFIED (source/Git)**. Objectives, orig
 - **Added:** `src/editing/MidiRevisionPlayer.{h,cpp}`, `src/project/MidiEditService.{h,cpp}`, `src/project/TakeCommitter.{h,cpp}`, `tests/MidiEditTests.cpp`.
 - **Modified:** `CMakeLists.txt`, `src/project/ProjectDocument.h`, `src/project/ProjectDocument.cpp`, `src/project/ProjectFile.cpp`. Persists MIDI ID high-water data.
 - **Integration/limits at delivery:** Headless. Both legacy rolls stayed read-only because the legacy note tuples lack revision targets. Stage 5 exposed editing in the separate project workspace. Take conversion still has no desktop command. Undo retains 128 session transactions, while persisted revision lists are separate.
-- **Tests/performance:** Edit validation, stale conflict, undo/redo, persistence, conversion, one-shot and loop handoff, chord-pitch ownership and burst publication; ASan/UBSan reported. On 4,096 notes, gesture p95 157.5 µs, playback preparation p95 41.7 µs, callback p95 1.25 µs with or without player in a steady-state test.
+- **Tests/performance:** Edit validation, stale conflict, undo/redo, persistence, conversion, one-shot and loop handoff, chord-pitch ownership and burst publication; ASan/UBSan reported.
 - **Rollback point:** `checkpoint/stage4-pre-editing` (`6770a94`).
 
 ## Stage 5 — Editable React piano roll and MIDI Project
@@ -49,18 +49,21 @@ File and integration lists below are **VERIFIED (source/Git)**. Objectives, orig
 - **Added:** `src/Composition.cpp`, `src/Composition.h`, `src/CompositionPreview.h`, `frontend/src/CompositionView.tsx`, `frontend/src/PianoEditor.tsx`, `frontend/src/compositionBridge.ts`, `frontend/src/composition.css`.
 - **Modified:** `CMakeLists.txt`, `src/Main.cpp`, `src/project/MidiEditService.h`, `frontend/src/main.tsx`, `frontend/src/Icon.tsx`.
 - **Integration/limits:** Web-enabled desktop feature with a single selected preview. Native fallback remains legacy only. Project track create/select and clip create/link/fork are exposed. Full native track transactions, arrangement routing and Session launch are not exposed. No desktop audio media support or plugin hosting.
-- **Tests/performance:** Historical WKWebView harness exercised mouse editing, shortcuts, stale targets, linked/fork, native save/reopen, nonzero preview samples, playhead, a 4,096-note operation and undo. One dense delete reached the next UI frame in 17 ms. Both builds and legacy harness passed historically. UI harness is outside this repository.
-- **Rollback point:** `checkpoint/stage5-pre-composition` (`86e3271`). There is no post-Stage-5 checkpoint branch in the inspected repo.
+- **Tests/performance:** Historical WKWebView harness exercised mouse editing, shortcuts, stale targets, linked/fork, native save/reopen, nonzero preview samples, playhead, a 4,096-note operation and undo. Both builds and legacy harness passed historically. UI harness is outside this repository.
+- **Rollback point:** `checkpoint/stage5-pre-composition` (`86e3271`). The later Stage 1–5 preservation point is `3401604`; use the full SHA in [Project state](12-PROJECT-STATE.md).
 
-## Rollback procedure
+## Subsequent milestones
 
-Checkpoints are local snapshot commits of the then-current working tree, including uncommitted work. Inspect their tree contents before relying on a ref. Compare consecutive pre-stage checkpoint trees with `git diff --name-status checkpoint/stage1-pre-scheduler checkpoint/stage2-pre-project` (substitute the two refs relevant to the stage). Compare the last checkpoint against current file contents with an inventory that includes untracked files. A regular working-tree diff alone omits them.
+| Checkpoint | Delivered scope at the milestone | Historical evidence |
+|---|---|---|
+| `8f169c2` | Dirty-project quit workflow and one device callback | [Task 02](../audits/task02-stability-remediation.md), following the [Stage 5 independent audit](../audits/stage5-independent-audit.md) |
+| `e3064fb` | Initial MIDI Project clip assignment to legacy arranger and protected style file lifecycle | [Task 03](../audits/task03-arranger-integration.md) |
+| `a630c0e` | Stage 6A scanner subprocess, catalogue and detached plugin lifecycle | [6A audit](../audits/stage06a-plugin-infrastructure.md) |
+| `85a010f`, `adba931`, `c183f65` | Stage 6B hosted audition, catalogue restore tolerance and independent editor opening | [First host](../audits/stage06b-first-hosted-instrument.md), [restore fix](../audits/stage06b-plugin-restoration-hotfix.md), [editor fix](../audits/stage06b-plugin-editor-hotfix.md) |
+| `fde412c`, `e32e1e1`, `0bab450` | Stage 6C.1–6C.3 scheduler, detached playback delegate and per-track host ownership | [Scheduler](../audits/stage06c1-arrangement-scheduler.md), [rendering](../audits/stage06c2-multitrack-rendering.md), [track ownership](../audits/stage06c3-per-track-plugin-ownership.md) |
+| `3110f0a`, `413d1d9`, `e07704c`, `1503e47` | Standalone arranger parts, legacy stems/trace, gated hosted rendering and assignment/inspector | [Stage 1](../audits/live-arranger-parts-stage1.md), [Stage 2](../audits/live-arranger-parts-stage2.md), [Stage 3](../audits/live-arranger-parts-stage3.md), [Stage 4](../audits/live-arranger-parts-stage4.md) |
+| Local changes at Phase 00 entry | Part identity/selection correction and instrument-picker/AU work | [Selection audit](../audits/arranger-part-selection-baseline.md), [Git baseline](12-PROJECT-STATE.md#git-baseline) |
 
-To undo one stage, preserve later or user changes first, then restore only that stage’s modified files from its pre-stage checkpoint and remove only the listed additions after review. Later stages depend on earlier ones, so use the checkpoint as a separate reference tree for historical reproduction instead of resetting the current work. Preserve `.keysstyle` and `.keysproject` user files independently. This handoff does not commit, push or undo a stage.
+## Recovery points
 
-## Report versus source
-
-- **VERIFIED (source):** README describes note editing as a future milestone and omits MIDI Project. Legacy note editing remains read-only, while Stage 5 implements editing in the separate project workspace.
-- **VERIFIED (source):** The early README says Intro/Ending each run one bar. `Arranger::beginBar` uses assigned ranges. One bar is the starter default.
-- **VERIFIED (source):** Stage 3's test-only status described that stage at delivery. Its render primitives are linked into Web-enabled production for preview now. The hybrid scheduler and `SessionHandoff` remain test exercised.
-- **VERIFIED (Git):** A stage report that says “complete” is not evidence that the stage is on `main` history or pushed. Inspect the working tree and checkpoint refs.
+Inspect a checkpoint tree and verify its contents before using it for reproduction. Compare two refs with `git diff --name-status checkpoint/stage1-pre-scheduler checkpoint/stage2-pre-project`. Use an isolated reference tree for a historical experiment. Compare current files with a Git inventory that includes untracked paths. Keep user project/style files and later working changes preserved. Ask for explicit approval before changing branch history, restoring user files or creating commit checkpoints.

@@ -139,7 +139,7 @@ std::unique_ptr<ArrangerPartRenderer> ArrangerPartRenderer::prepare(Arranger& ar
         return {};
     for (const auto& binding : bindings)
         if (!binding.instrument || !binding.instrument->matches(rate, std::min(frames, unsigned(maxFrames)))
-            || !binding.instrument->layoutMatches() || binding.instrument->processor().producesMidi()
+            || !binding.instrument->layoutMatches()
             || binding.instrument->processor().getPlayHead()
             || std::count_if(bindings.begin(), bindings.end(), [&](const auto& b)
                 { return b.id == binding.id || b.instrument == binding.instrument; }) != 1)

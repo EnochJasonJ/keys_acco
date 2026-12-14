@@ -1,4 +1,6 @@
 #include "MidiEditService.h"
+#include "MidiQuantize.h"
+#include "diagnostics/MidiEditTiming.h"
 #include <limits>
 
 namespace keys::project
@@ -9,6 +11,9 @@ MidiEditResult invalid(MidiEditStatus status, const char* detail)
 {
     return {status, {}, detail};
 }
+
+using editing::EditStage;
+using editing::EditTimer;
 
 bool sameState(const std::shared_ptr<const ClipRevision>& a, const std::shared_ptr<const ClipRevision>& b) noexcept
 {
@@ -32,19 +37,57 @@ bool validNote(std::uint32_t clipLength, std::int64_t start, std::int64_t end, s
         && pitch >= 0 && pitch <= 127 && velocity >= 1 && velocity <= 127 && channel >= 1 && channel <= 16;
 }
 
-// Sort IDs once per selection, then visit each note exactly once. Duplicate
-// selection IDs are invalid, so a multi-note delta can never be applied twice.
-std::optional<std::vector<NoteId>> selection(std::span<const NoteId> ids, const MidiSource& midi)
+std::optional<std::vector<NoteId>> orderedSelection(std::span<const NoteId> ids, std::size_t noteCount)
 {
-    if (ids.empty() || ids.size() > midi.notes.size())
+    if (ids.empty() || ids.size() > noteCount)
         return {};
     std::vector<NoteId> sorted(ids.begin(), ids.end());
     std::sort(sorted.begin(), sorted.end());
     if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
         return {};
+    return sorted;
+}
+
+std::optional<std::vector<NoteId>> selection(std::span<const NoteId> ids, const MidiSource& midi)
+{
+    const EditTimer timing(EditStage::selection);
+    auto sorted = orderedSelection(ids, midi.notes.size());
+    if (!sorted)
+        return {};
     const auto matches = std::count_if(midi.notes.begin(), midi.notes.end(),
-        [&](const MidiNote& note) { return std::binary_search(sorted.begin(), sorted.end(), note.id); });
-    return static_cast<std::size_t>(matches) == ids.size() ? std::optional{std::move(sorted)} : std::nullopt;
+        [&](const MidiNote& note) { return std::binary_search(sorted->begin(), sorted->end(), note.id); });
+    return static_cast<std::size_t>(matches) == ids.size() ? std::move(sorted) : std::nullopt;
+}
+
+struct CapturedNotes
+{
+    MidiClipboard clipboard;
+    std::uint64_t end = 0;
+};
+
+std::optional<CapturedNotes> captureNotes(const MidiEditView& view, std::span<const NoteId> ids)
+{
+    const EditTimer timing(EditStage::selection);
+    const auto& source = std::get<MidiSource>(*view.revision->data);
+    const auto chosen = orderedSelection(ids, source.notes.size());
+    if (!chosen)
+        return {};
+
+    CapturedNotes result;
+    result.clipboard.notes.reserve(ids.size());
+    auto first = view.revision->length;
+    for (const auto& note : source.notes)
+        if (std::binary_search(chosen->begin(), chosen->end(), note.id))
+        {
+            first = std::min(first, note.tick);
+            result.end = std::max(result.end, static_cast<std::uint64_t>(note.tick) + note.length);
+            result.clipboard.notes.push_back({note.tick, note.length, note.channel, note.pitch, note.velocity});
+        }
+    if (result.clipboard.notes.size() != chosen->size())
+        return {};
+    for (auto& note : result.clipboard.notes)
+        note.tick -= first;
+    return result;
 }
 
 bool insert(MidiSource& midi, const InsertNote& request, std::uint32_t clipLength, std::uint32_t& nextId)
@@ -74,11 +117,43 @@ bool editNote(MidiNote& note, const AdjustNotes& edit, std::uint32_t clipLength,
     return true;
 }
 
-std::int64_t snap(std::uint32_t value, std::uint32_t grid, unsigned strength)
+bool adjustNotes(MidiSource& midi, const AdjustNotes& adjust, std::uint32_t length, bool& changed)
 {
-    const auto nearest = ((static_cast<std::int64_t>(value) + grid / 2) / grid) * grid;
-    const auto delta = (nearest - value) * strength;
-    return value + (delta + (delta < 0 ? -50 : 50)) / 100;
+    const auto chosen = [&]
+    {
+        const EditTimer timing(EditStage::selection);
+        return orderedSelection(adjust.ids, midi.notes.size());
+    }();
+    if (!chosen)
+        return false;
+
+    // Both paths edit only the private candidate. Reject the entire gesture
+    // if any requested ID is missing or any new note value is invalid.
+    const EditTimer timing(EditStage::adjust);
+    if (std::adjacent_find(midi.notes.begin(), midi.notes.end(),
+            [](const auto& a, const auto& b) { return a.id >= b.id; }) == midi.notes.end())
+    {
+        auto next = midi.notes.begin();
+        for (const auto id : *chosen)
+        {
+            while (next != midi.notes.end() && next->id < id)
+                ++next;
+            if (next == midi.notes.end() || next->id != id || !editNote(*next, adjust, length, changed))
+                return false;
+            ++next;
+        }
+        return true;
+    }
+
+    std::size_t matched = 0;
+    for (auto& note : midi.notes)
+        if (std::binary_search(chosen->begin(), chosen->end(), note.id))
+        {
+            if (!editNote(note, adjust, length, changed))
+                return false;
+            ++matched;
+        }
+    return matched == chosen->size();
 }
 
 bool apply(MidiSource& midi, const MidiEdit& request, std::uint32_t length, std::uint32_t& nextId, bool& changed)
@@ -107,27 +182,24 @@ bool apply(MidiSource& midi, const MidiEdit& request, std::uint32_t length, std:
 
     if (const auto* remove = std::get_if<DeleteNotes>(&request))
     {
-        const auto chosen = selection(remove->ids, midi);
+        const EditTimer timing(EditStage::selection);
+        const auto chosen = orderedSelection(remove->ids, midi.notes.size());
         if (!chosen)
             return false;
-        std::erase_if(midi.notes, [&](const auto& note) { return std::binary_search(chosen->begin(), chosen->end(), note.id); });
+        const auto erased = std::erase_if(midi.notes, [&](const auto& note)
+        {
+            return std::binary_search(chosen->begin(), chosen->end(), note.id);
+        });
         changed = true;
-        return true;
+        return erased == chosen->size();
     }
 
     if (const auto* adjust = std::get_if<AdjustNotes>(&request))
-    {
-        const auto chosen = selection(adjust->ids, midi);
-        if (!chosen)
-            return false;
-        for (auto& note : midi.notes)
-            if (std::binary_search(chosen->begin(), chosen->end(), note.id) && !editNote(note, *adjust, length, changed))
-                return false;
-        return true;
-    }
+        return adjustNotes(midi, *adjust, length, changed);
 
     const auto& quantize = std::get<QuantizeNotes>(request);
-    if (quantize.gridTicks == 0 || quantize.strength > 100)
+    if (quantize.gridTicks == 0 || quantize.strength > 100 || quantize.swing > 100
+        || (quantize.quantizeLength && quantize.swing != 0))
         return false;
     const auto chosen = selection(quantize.ids, midi);
     if (!chosen)
@@ -136,9 +208,10 @@ bool apply(MidiSource& midi, const MidiEdit& request, std::uint32_t length, std:
         if (std::binary_search(chosen->begin(), chosen->end(), note.id))
         {
             const auto duration = quantize.quantizeLength
-                ? std::clamp<std::int64_t>(snap(note.length, quantize.gridTicks, quantize.strength), 1, length)
+                ? std::clamp<std::int64_t>(quantizeMidiTick(note.length, quantize.gridTicks, quantize.strength, 0), 1, length)
                 : note.length;
-            const auto start = std::clamp<std::int64_t>(snap(note.tick, quantize.gridTicks, quantize.strength), 0, length - duration);
+            const auto snapped = quantizeMidiTick(note.tick, quantize.gridTicks, quantize.strength, quantize.swing);
+            const auto start = std::clamp<std::int64_t>(snapped, 0, length - duration);
             changed |= start != note.tick || duration != note.length;
             note.tick = static_cast<std::uint32_t>(start);
             note.length = static_cast<std::uint32_t>(duration);
@@ -164,6 +237,7 @@ std::optional<MidiEditView> MidiEditService::view(InstanceId id) const
 
 MidiEditResult MidiEditService::checkTarget(MidiEditTarget target) const
 {
+    const EditTimer timing(EditStage::target);
     const auto* instance = document.clips.find(target.instance);
     if (!instance)
         return invalid(MidiEditStatus::missingClip, "Clip instance no longer exists");
@@ -180,10 +254,16 @@ MidiEditResult MidiEditService::checkTarget(MidiEditTarget target) const
 
 void MidiEditService::remember(Transaction transaction)
 {
+    const EditTimer timing(EditStage::history);
     future.clear();
     if (past.size() == undoLimit)
         past.erase(past.begin());
     past.push_back(std::move(transaction));
+}
+
+void MidiEditService::rememberStructuralEdit(StructuralEdit edit)
+{
+    remember(std::move(edit));
 }
 
 MidiEditResult MidiEditService::commit(MidiEditTarget target, std::span<const MidiEdit> gesture)
@@ -193,8 +273,29 @@ MidiEditResult MidiEditService::commit(MidiEditTarget target, std::span<const Mi
         return checked;
 
     const auto before = document.clips.current(target.content);
-    auto midi = std::get<MidiSource>(*before->data);
+    auto midi = [&]
+    {
+        const EditTimer timing(EditStage::copy);
+        const auto& source = std::get<MidiSource>(*before->data);
+        std::size_t extraNotes = 0;
+        if (gesture.size() == 1)
+        {
+            if (std::holds_alternative<InsertNote>(gesture.front()))
+                extraNotes = 1;
+            if (const auto* paste = std::get_if<PasteNotes>(&gesture.front()))
+                extraNotes = paste->clipboard.notes.size();
+        }
+        if (!extraNotes)
+            return source;
+
+        MidiSource candidate;
+        candidate.notes.reserve(source.notes.size() + extraNotes);
+        candidate.notes.assign(source.notes.begin(), source.notes.end());
+        candidate.events = source.events;
+        return candidate;
+    }();
     auto nextId = document.clips.midiIdHighWater(target.content);
+    const auto originalHighWater = nextId;
     bool changed = false;
     for (const auto& operation : gesture)
         if (!apply(midi, operation, before->length, nextId, changed))
@@ -205,35 +306,47 @@ MidiEditResult MidiEditService::commit(MidiEditTarget target, std::span<const Mi
     if (!revision)
         return invalid(MidiEditStatus::invalidEdit, "Clip revision ID space exhausted");
 
-    const auto after = std::make_shared<const ClipRevision>(*revision, before->length, std::move(midi));
-    if (const auto appended = document.clips.appendRevision(target.content, after); appended.failed())
-        return {MidiEditStatus::invalidEdit, {}, appended.getErrorMessage()};
+    std::shared_ptr<const ClipRevision> after;
+    {
+        const EditTimer timing(EditStage::revision);
+        after = std::make_shared<const ClipRevision>(*revision, before->length, std::move(midi));
+        if (const auto appended = document.clips.appendRevision(target.content, after); appended.failed())
+            return {MidiEditStatus::invalidEdit, {}, appended.getErrorMessage()};
+    }
     remember(Change{target.instance, target.content, before, after});
     target.revision = *revision;
-    return {MidiEditStatus::applied, target, {}};
+    MidiEditResult result{MidiEditStatus::applied, target, {}};
+    if (nextId > originalHighWater)
+        result.allocatedNotes = AllocatedMidiNoteIds{originalHighWater + 1, nextId};
+    return result;
 }
 
 std::optional<MidiClipboard> MidiEditService::copy(MidiEditTarget target, std::span<const NoteId> ids) const
 {
     if (checkTarget(target).status != MidiEditStatus::noChange)
         return {};
-    const auto revision = document.clips.current(target.content);
-    const auto& midi = std::get<MidiSource>(*revision->data);
-    const auto chosen = selection(ids, midi);
-    if (!chosen)
+    auto captured = captureNotes(*view(target.instance), ids);
+    if (!captured)
         return {};
+    return std::move(captured->clipboard);
+}
 
-    MidiClipboard clipboard;
-    auto first = revision->length;
-    for (const auto& note : midi.notes)
-        if (std::binary_search(chosen->begin(), chosen->end(), note.id))
-        {
-            first = std::min(first, note.tick);
-            clipboard.notes.push_back({note.tick, note.length, note.channel, note.pitch, note.velocity});
-        }
-    for (auto& note : clipboard.notes)
-        note.tick -= first;
-    return clipboard;
+MidiEditResult MidiEditService::duplicate(MidiEditTarget target, std::span<const NoteId> ids, std::uint32_t grid)
+{
+    const auto checked = checkTarget(target);
+    if (checked.status != MidiEditStatus::noChange)
+        return checked;
+    const auto selected = view(target.instance);
+    auto captured = captureNotes(*selected, ids);
+    if (!captured)
+        return invalid(MidiEditStatus::invalidEdit, "Select notes to duplicate");
+    if (grid == 0)
+        return invalid(MidiEditStatus::invalidEdit, "Invalid edit or notes do not fit");
+    const auto start = (captured->end + grid - 1) / grid * grid;
+    if (start >= selected->revision->length)
+        return invalid(MidiEditStatus::invalidEdit, "Invalid edit or notes do not fit");
+    const MidiEdit operation = PasteNotes{std::move(captured->clipboard), static_cast<std::uint32_t>(start)};
+    return commit(target, std::span(&operation, 1));
 }
 
 MidiEditResult MidiEditService::makeIndependent(MidiEditTarget target, ContentId newContent)
@@ -254,6 +367,12 @@ MidiEditResult MidiEditService::makeIndependent(MidiEditTarget target, ContentId
 
 MidiEditResult MidiEditService::restore(const Transaction& transaction, bool forward)
 {
+    if (const auto* structural = std::get_if<StructuralEdit>(&transaction))
+    {
+        const auto result = (*structural)(forward);
+        return {result.wasOk() ? MidiEditStatus::applied : MidiEditStatus::historyConflict,
+                {}, result.getErrorMessage(), {}, false};
+    }
     if (const auto* change = std::get_if<Change>(&transaction))
     {
         const auto active = document.clips.current(change->content);

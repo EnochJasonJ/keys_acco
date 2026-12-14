@@ -1,5 +1,7 @@
 # Piano roll to Live Arranger integration
 
+> Historical Task 03 design. The [Task 03 audit](../audits/task03-arranger-integration.md) records its implementation. The [multitrack parts design](live-arranger-multitrack-parts.md) and [current project/style contract](../engineering-handoff/04-PROJECT-AND-MIDI.md) cover the later schema-3 workflow.
+
 ## 1. Current architecture
 
 The inspected checkout is `handoff/keys-stage5-complete` at `e291ded`, with Task 02 code and both audit reports present as uncommitted work. The current source includes Task 02’s native project quit guard and single device renderer. The older handoff describes separate JUCE callbacks and predates those changes.

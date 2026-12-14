@@ -151,10 +151,14 @@ public:
         return commit(std::move(next));
     }
 
-    juce::Result remove(Section section, PartId target)
+    enum class Removal { addedPart, legacyOverride };
+
+    juce::Result remove(Section section, PartId target, Removal action)
     {
         if (!validSection(section) || target == PartId{})
             return juce::Result::fail("Invalid destination part");
+        if (legacyLane(section, target).has_value() != (action == Removal::legacyOverride))
+            return juce::Result::fail("The part no longer matches the requested action");
         auto next = style.parts;
         if (!std::erase_if(next.sections[section], [target](const auto& part) { return part.id == target; }))
             return juce::Result::fail("Choose an added part or a legacy override");

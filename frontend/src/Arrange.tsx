@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { MidiNoteCanvas } from './MidiNoteCanvas';
 import { Icon } from './Icon';
 import { ArrangerPartInspector } from './ArrangerPartInspector';
+import { barSections, legacyRegions, projectParts, selectedPartId } from './arrangerSelection';
+import type { PartSelection } from './arrangerSelection';
 import type { PartDestination } from './CompositionView';
 import { editArrangement, initialArrangement, sectionLabels, sections, subscribeArrangement } from './bridge';
-import type { Edit, Editor, Note, Project, Range, Section, Track, Transport } from './bridge';
+import type { Edit, Editor, Note, Project, Range, Section, TimelinePart, Track, Transport } from './bridge';
 
 const ticksPerBar = 3840;
 const pitchRowHeight = 9;
@@ -36,6 +38,7 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
   const [project, setProject] = useState<Project>();
   const [editor, setEditor] = useState<Editor>();
   const [issue, setIssue] = useState('');
+  const [activePart, setActivePart] = useState<PartSelection>();
   const [inspector, setInspector] = useState(true);
   const [piano, setPiano] = useState(true);
   const [zoom, setZoom] = useState(90);
@@ -43,7 +46,7 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
   const [preview, setPreview] = useState<Range>();
   const [viewport, setViewport] = useState({ x: 0, width: 720 });
   const scroll = useRef<HTMLDivElement>(null);
-  const drag = useRef<{ anchor: number; range: Range } | undefined>(undefined);
+  const drag = useRef<{ anchor: number; range: Range; lane?: Track } | undefined>(undefined);
 
   useEffect(() => {
     let disposed = false;
@@ -68,6 +71,13 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
   }, []);
 
   const ready = !!project && !!editor;
+  const inspectorSection = editor?.section;
+  const styleEpoch = project?.style.styleEpoch;
+  const selectInspectedPart = useCallback((id: number | undefined) => {
+    setActivePart(id !== undefined && inspectorSection && styleEpoch !== undefined
+      ? { section: inspectorSection, id, styleEpoch } : undefined);
+  }, [inspectorSection, styleEpoch]);
+
   useEffect(() => {
     const element = scroll.current;
     if (!ready || !element) return;
@@ -79,6 +89,13 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
   }, [ready]);
 
   const markers = useMemo(() => project ? arrangeMarkers(project.style) : [], [project]);
+  const projection = useMemo(() => {
+    if (!project || !editor?.section) return;
+    const { style } = project;
+    const { overrides, added } = projectParts(style);
+    const sectionAtBar = barSections(style.bars.length, markers, editor.section);
+    return { overrides, added, sectionAtBar, regions: tracks.map(lane => legacyRegions(style, lane, sectionAtBar, overrides)) };
+  }, [project, editor?.section, markers]);
   const notes = useMemo(() => {
     const lanes: [Note[], Note[]] = [[], []];
     for (const note of project?.style.notes ?? []) lanes[note[0]].push(note);
@@ -108,11 +125,13 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
     void editArrangement(action).catch(reason => setIssue(reason instanceof Error ? reason.message : String(reason)));
   }
 
-  if (!project || !editor) return <section className="arrange-loading" aria-label="Arrange">
+  if (!project || !editor || !projection) return <section className="arrange-loading" aria-label="Arrange">
     {issue || 'Loading arrangement…'}
   </section>;
 
   const { style } = project;
+  const { overrides, added, sectionAtBar, regions } = projection;
+  const partId = selectedPartId(activePart, editor.section, style.styleEpoch);
   const count = style.bars.length;
   const width = Math.max(zoom, viewport.width / count);
   const recording = transport?.recording ?? false;
@@ -125,14 +144,23 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
     '--bar-width': width + 'px', '--ruler-height': rulerHeight + 'px', '--pitch-height': pitchRowHeight + 'px',
   } as CSSProperties;
 
+  function inspectPart(id: number, section: Section, showRange = false) {
+    setInspector(true);
+    setActivePart({ id, section, styleEpoch: style.styleEpoch });
+    if (showRange || section !== editor?.section) edit({ type: 'selectSection', section, showRange });
+  }
+
   function barAt(event: ReactPointerEvent<HTMLElement>) {
     return Math.max(1, Math.min(count, Math.floor((event.clientX - event.currentTarget.getBoundingClientRect().left) / width) + 1));
   }
 
   function pointerDown(event: ReactPointerEvent<HTMLElement>) {
-    if (recording || event.button !== 0 || (event.target instanceof Element && event.target.closest('button'))) return;
+    if (recording || event.button !== 0) return;
+    const button = event.target instanceof Element ? event.target.closest('button') : null;
+    const legacy = button?.dataset.legacyLane;
+    if (button && legacy === undefined) return;
     const bar = barAt(event);
-    drag.current = { anchor: bar, range: [bar, bar] };
+    drag.current = { anchor: bar, range: [bar, bar], lane: legacy === '0' ? 0 : legacy === '1' ? 1 : undefined };
     setPreview([bar, bar]);
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -146,10 +174,17 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
   }
 
   function finishRange(commit: boolean) {
-    const selectedRange = drag.current?.range;
+    const gesture = drag.current;
     drag.current = undefined;
     setPreview(undefined);
-    if (commit && selectedRange) edit({ type: 'selectRange', first: selectedRange[0], last: selectedRange[1] });
+    if (!commit || !gesture) return;
+    const [first, last] = gesture.range;
+    const section = sectionAtBar[first - 1];
+    if (first === last && gesture.lane !== undefined) {
+      if (section) inspectPart(style.legacyIds[section][gesture.lane], section);
+      else setActivePart(undefined);
+    }
+    edit({ type: 'selectRange', first, last });
   }
 
   function hitMasks(bar: number, lane: Track) {
@@ -157,16 +192,21 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
     return lane === 0 ? [pattern.hat, pattern.snare, pattern.kick] : [pattern.bass];
   }
 
-  function clips(lane: Track) {
-    const result: Array<{ first: number; last: number; recorded: boolean }> = [];
-    for (let bar = 0; bar < count; ++bar) {
-      const recorded = (style.bars[bar].recordedTracks & (1 << lane)) !== 0;
-      if (!recorded && !hitMasks(bar, lane).some(Boolean)) continue;
-      const previous = result[result.length - 1];
-      if (recorded && previous?.recorded && previous.last === bar - 1) previous.last = bar;
-      else result.push({ first: bar, last: bar, recorded });
-    }
-    return result;
+  function assignedRegion(part: TimelinePart, first: number, last: number, origin = 0) {
+    const [start, end] = style.sections[sectionLabels[part.section]];
+    const finish = part.repeat ? end : Math.min(end, start - 1 + part.length / ticksPerBar);
+    const from = Math.max(first, start - 1);
+    const to = Math.min(last, finish);
+    if (to <= from) return null;
+    return <button className="region assigned-region" disabled={recording}
+      data-selected={part.section === editor?.section && partId === part.id}
+      aria-pressed={part.section === editor?.section && partId === part.id}
+      aria-label={part.name + ' · ' + part.instrument + ' in ' + sectionLabels[part.section]}
+      title={part.name + ' · ' + part.instrument}
+      style={{ left: (from - origin) * width + 1, width: Math.max(4, (to - from) * width - 2) }}
+      onClick={() => inspectPart(part.id, part.section, true)}>
+      <span>{overrides.has(part.id) ? part.instrument : part.name}</span>
+    </button>;
   }
 
   const controls = <>
@@ -216,23 +256,32 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
 
     <div className="arrange-workspace">
       {inspector && <aside className="inspector">
-        <h3>{trackNames[track]}</h3>
-        <p>{track === 0 ? 'Built-in kit' : 'Monophonic bass'}</p>
+        <h3>Recording lane</h3>
+        <p>{trackNames[track]}</p>
         <div className="inspector-section">
           <h3>Section assignment</h3>
           {controls}
         </div>
         <ArrangerPartInspector key={editor.section} section={['MAIN_A', 'MAIN_B', 'INTRO', 'FILL', 'ENDING', 'MAIN_C', 'BREAK'].indexOf(editor.section)} label={sectionLabels[editor.section]}
-          playing={playing} recording={recording} styleRevision={project.revision} replace={replace} />
+          playing={playing} recording={recording} styleRevision={project.revision} styleEpoch={style.styleEpoch}
+          replace={replace} selected={partId} onSelect={selectInspectedPart} />
       </aside>}
       <div className="track-column">
         <div className="track-heading">Tracks</div>
         {tracks.map(lane => <div key={lane} className="track-head" data-track={lane} data-armed={track === lane}>
-          <button className="track-name" disabled={recording} onClick={() => edit({ type: 'armTrack', track: lane })}>
+          <button className="track-name" aria-pressed={partId === style.legacyIds[editor.section][lane]}
+            disabled={recording} onClick={() => inspectPart(style.legacyIds[editor.section][lane], editor.section)}>
             <Icon name={lane === 0 ? 'drums' : 'bass'} /><span>{trackNames[lane]}</span>
           </button>
           <button aria-label={'Arm ' + trackNames[lane]} aria-pressed={track === lane}
             disabled={recording} onClick={() => edit({ type: 'armTrack', track: lane })}>R</button>
+        </div>)}
+        {added.map(part => <div key={part.id} className="track-head" data-assigned-part>
+          <button className="track-name" aria-pressed={editor.section === part.section && partId === part.id}
+            title={part.name + ' · ' + sectionLabels[part.section]} disabled={recording}
+            onClick={() => inspectPart(part.id, part.section, true)}>
+            <Icon name="piano" /><span>{part.name}</span>
+          </button>
         </div>)}
         <div className="track-spacer" />
         {piano && <div className="pitch-keys">
@@ -262,17 +311,38 @@ export function Arrange({ transport, recordSlot, replace }: { transport: Transpo
                 onClick={() => edit({ type: 'selectSection', section, showRange: true })}>{sectionLabels[section]}</button>)}
             </div>
             {tracks.map(lane => <div key={lane} className="track-lane" data-track={lane}>
-              {clips(lane).map(region => <div className="region" data-recorded={region.recorded}
-                data-selected={region.first < selected[1] && region.last >= selected[0] - 1}
+              {regions[lane].filter(region => !region.replacement).map(region => <button className="region legacy-region"
+                data-legacy-lane={lane} data-recorded={region.recorded} disabled={recording}
+                data-selected={region.section === editor.section && partId === style.legacyIds[editor.section][lane]}
+                aria-pressed={region.section === editor.section && partId === style.legacyIds[editor.section][lane]}
+                aria-label={trackNames[lane] + ' · Bars ' + (region.first + 1) + '–' + (region.last + 1)}
+                onClick={event => {
+                  // Pointer gestures are handled by the range drag on the timeline.
+                  if (event.detail !== 0) return;
+                  const section = region.section;
+                  if (section) inspectPart(style.legacyIds[section][lane], section);
+                  else setActivePart(undefined);
+                  edit({ type: 'selectRange', first: region.first + 1, last: region.last + 1 });
+                }}
                 key={region.first} style={{ left: region.first * width + 1, width: (region.last - region.first + 1) * width - 2 }}>
                 <span>{trackNames[lane]}{region.recorded && ' MIDI'}</span>
                 {!region.recorded && hitMasks(region.first, lane).flatMap((mask, row) =>
                   Array.from({ length: 8 }, (_, step) => (mask & (1 << step)) !== 0
                     ? <i key={row + ':' + step} style={{ left: step * width / 8 + 3, top: 20 + 7 * row }} /> : null))}
-              </div>)}
+              </button>)}
               {notes[lane].length > 0 && <MidiNoteCanvas notes={notes[lane]} track={lane} barWidth={width}
                 scrollX={viewport.x} viewportWidth={viewport.width} height={trackHeight} />}
+              {regions[lane].map(region => region.replacement && <div className="legacy-override" key={region.first}
+                style={{ left: region.first * width, width: (region.last - region.first + 1) * width }}>
+                {assignedRegion(region.replacement, region.first, region.last + 1, region.first)}
+              </div>)}
             </div>)}
+            {added.map(part => {
+              const [first, last] = style.sections[sectionLabels[part.section]];
+              return <div className="track-lane" data-assigned-part key={part.id}>
+                {assignedRegion(part, first - 1, last)}
+              </div>;
+            })}
             <div className="lane-spacer" />
             {playhead !== null && <i className="playhead" style={{ left: playhead }} />}
           </div>

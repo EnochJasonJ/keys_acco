@@ -6,6 +6,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(KEYS_BUILD_APP "Build the Keys desktop application" ON)
 option(KEYS_BUILD_SCHEDULER_TESTS "Build the headless hybrid scheduler tests" OFF)
+option(KEYS_BUILD_UI_VIEWPORT_BASELINE "Build the isolated KeysUI viewport experiment" OFF)
+option(KEYS_BUILD_UI_VIEWPORT_SDL "Build the isolated KeysUI SDL GPU experiment" OFF)
+option(KEYS_BUILD_UI_VIEWPORT_METAL "Build the isolated KeysUI AppKit and Metal reference" OFF)
+option(KEYS_BUILD_KEYSUI "Build the opt-in macOS MIDI Project KeysUI workspace" OFF)
+option(KEYS_BUILD_UI_SDL_QUALIFICATION "Build the isolated SDL platform and editor qualification probe" OFF)
+
+if(KEYS_BUILD_UI_SDL_QUALIFICATION AND (NOT APPLE OR NOT KEYS_BUILD_UI_VIEWPORT_SDL))
+    message(FATAL_ERROR "The macOS SDL qualification probe requires KEYS_BUILD_UI_VIEWPORT_SDL=ON.")
+endif()
 
 if(KEYS_BUILD_SCHEDULER_TESTS)
     enable_testing()
@@ -22,18 +31,33 @@ option(KEYS_BUILD_ENGINE_TESTS "Build the headless native multitrack engine test
 
 option(KEYS_BUILD_MIDI_EDIT_TESTS "Build the headless MIDI editing and playback handoff tests" OFF)
 
-if(NOT KEYS_BUILD_APP AND NOT KEYS_BUILD_PROJECT_TESTS AND NOT KEYS_BUILD_ENGINE_TESTS AND NOT KEYS_BUILD_MIDI_EDIT_TESTS)
-    return()
-endif()
-
-include(FetchContent)
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
-FetchContent_Declare(JUCE
-    URL https://codeload.github.com/juce-framework/JUCE/tar.gz/refs/tags/8.0.12
-    URL_HASH SHA256=dec1a8baee5aaec4502b717a421b850e257ab7e9c2efd03766185ec1957cf102)
-FetchContent_MakeAvailable(JUCE)
+if(KEYS_BUILD_APP OR KEYS_BUILD_PROJECT_TESTS OR KEYS_BUILD_ENGINE_TESTS OR KEYS_BUILD_MIDI_EDIT_TESTS OR KEYS_BUILD_UI_VIEWPORT_BASELINE OR KEYS_BUILD_UI_SDL_QUALIFICATION)
+    include(FetchContent)
+    FetchContent_Declare(JUCE
+        URL https://codeload.github.com/juce-framework/JUCE/tar.gz/refs/tags/8.0.12
+        URL_HASH SHA256=dec1a8baee5aaec4502b717a421b850e257ab7e9c2efd03766185ec1957cf102)
+    FetchContent_MakeAvailable(JUCE)
+endif()
+
+if(KEYS_BUILD_KEYSUI AND (NOT APPLE OR NOT KEYS_BUILD_APP))
+    message(FATAL_ERROR "KeysUI requires the macOS desktop application.")
+endif()
+
+if(APPLE AND (KEYS_BUILD_UI_VIEWPORT_METAL OR KEYS_BUILD_UI_SDL_QUALIFICATION OR KEYS_BUILD_KEYSUI))
+    enable_language(OBJCXX)
+endif()
+
+if(KEYS_BUILD_UI_VIEWPORT_SDL OR KEYS_BUILD_KEYSUI)
+    include(cmake/KeysSDL.cmake)
+endif()
+
+if(KEYS_BUILD_UI_VIEWPORT_BASELINE OR KEYS_BUILD_UI_VIEWPORT_SDL OR KEYS_BUILD_UI_VIEWPORT_METAL OR KEYS_BUILD_KEYSUI)
+    enable_testing()
+    add_subdirectory(experiments/keysui-viewport)
+endif()
 
 if(KEYS_BUILD_PROJECT_TESTS)
     enable_testing()
@@ -97,6 +121,9 @@ endif()
 
 
 option(KEYS_WEB_UI "Build the embedded React transport (requires Node.js and npm)" ${APPLE})
+if(KEYS_BUILD_KEYSUI AND NOT KEYS_WEB_UI)
+    message(FATAL_ERROR "KeysUI uses the MIDI Project owner from the embedded build. Keep KEYS_WEB_UI=ON for fallback.")
+endif()
 juce_add_gui_app(MidiArranger PRODUCT_NAME "MIDI Arranger"
     NEEDS_WEB_BROWSER ${KEYS_WEB_UI}
     BUNDLE_ID com.midiarranger.desktop)
@@ -108,6 +135,15 @@ target_compile_definitions(MidiArranger PRIVATE
 target_link_libraries(MidiArranger PRIVATE
     juce::juce_gui_basics juce::juce_audio_devices juce::juce_recommended_config_flags)
 
+
+if(KEYS_BUILD_KEYSUI)
+    add_subdirectory(src/keysui)
+    add_custom_command(TARGET MidiArranger POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:MidiArranger>/Contents/Resources"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${keys_sdl3_SOURCE_DIR}/LICENSE.txt"
+            "$<TARGET_BUNDLE_DIR:MidiArranger>/Contents/Resources/SDL-LICENSE.txt"
+        VERBATIM)
+endif()
 
 if(KEYS_WEB_UI)
     find_program(KEYS_NODE_EXECUTABLE NAMES node REQUIRED)
@@ -148,6 +184,7 @@ if(KEYS_WEB_UI)
 
     target_sources(MidiArranger PRIVATE "${web_assets}"
         src/Composition.cpp
+        src/CompositionArrangement.cpp
         src/project/ProjectDocument.cpp
         src/project/ProjectFile.cpp
         src/project/LegacyStyleAdapter.cpp
@@ -180,6 +217,24 @@ if(KEYS_PLUGIN_HOSTING AND APPLE)
     endif()
     target_compile_definitions(MidiArranger PRIVATE KEYS_PLUGIN_HOSTING=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=1)
     find_library(KEYS_CORE_AUDIO_KIT CoreAudioKit REQUIRED)
+    option(KEYS_BUILD_PLUGIN_INSTANTIATION_PROBE "Build the isolated plug-in instantiation diagnostic and VST3 effect fixture" OFF)
+    if(KEYS_BUILD_PLUGIN_INSTANTIATION_PROBE)
+        add_executable(KeysPluginInstantiationProbe tests/diagnostics/PluginInstantiationProbe.cpp src/plugins/PluginLifecycle.cpp)
+        target_include_directories(KeysPluginInstantiationProbe PRIVATE src)
+        target_compile_definitions(KeysPluginInstantiationProbe PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=1
+            JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 KEYS_PLUGIN_INSTANTIATION_TRACE=1)
+        target_link_libraries(KeysPluginInstantiationProbe PRIVATE juce::juce_audio_processors
+            "${KEYS_CORE_AUDIO_KIT}" "-framework CoreFoundation" juce::juce_recommended_config_flags)
+        juce_add_plugin(KeysEffectProbeFixture
+            COMPANY_NAME "Keys" PRODUCT_NAME "Keys Effect Probe Fixture"
+            BUNDLE_ID com.keys.experimental.effectprobefixture
+            PLUGIN_MANUFACTURER_CODE Keys PLUGIN_CODE Qffx FORMATS VST3
+            COPY_PLUGIN_AFTER_BUILD FALSE)
+        target_sources(KeysEffectProbeFixture PRIVATE experiments/keysui-viewport/sdl/qualification/EditorFixture.cpp)
+        target_compile_definitions(KeysEffectProbeFixture PRIVATE KEYS_EFFECT_PROBE_FIXTURE=1
+            JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+        target_link_libraries(KeysEffectProbeFixture PRIVATE juce::juce_audio_processors)
+    endif()
     target_link_libraries(MidiArranger PRIVATE juce::juce_audio_processors "${KEYS_CORE_AUDIO_KIT}")
     add_dependencies(MidiArranger KeysPluginScanner)
     set_property(TARGET MidiArranger APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:KeysPluginScanner>")
@@ -214,13 +269,20 @@ if(KEYS_PLUGIN_HOSTING AND APPLE)
             "${KEYS_CORE_AUDIO_KIT}" juce::juce_recommended_config_flags)
         add_test(NAME KeysProjectPlaybackTests COMMAND KeysProjectPlaybackTests)
         add_executable(KeysHostedProjectTests tests/HostedProjectTests.cpp
-            src/Composition.cpp src/CompositionHosted.cpp src/plugins/PluginLifecycle.cpp
+            src/Composition.cpp src/CompositionArrangement.cpp src/CompositionHosted.cpp src/plugins/PluginLifecycle.cpp
             src/plugins/PluginRegistry.cpp src/plugins/ScannerProcess.cpp src/editing/MidiRevisionPlayer.cpp
             src/engine/AudioEngine.cpp src/engine/RenderPlan.cpp src/engine/TrackEdits.cpp
             src/project/ProjectDocument.cpp src/project/ProjectFile.cpp src/project/LegacyStyleAdapter.cpp
             src/project/MidiEditService.cpp)
         target_include_directories(KeysHostedProjectTests PRIVATE src)
-        target_compile_definitions(KeysHostedProjectTests PRIVATE KEYS_PLUGIN_HOSTING=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+        target_compile_definitions(KeysHostedProjectTests PRIVATE KEYS_PLUGIN_HOSTING=1 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0
+            JUCE_PLUGINHOST_AU=1 JUCE_PLUGINHOST_VST3=1)
+        if(KEYS_BUILD_KEYSUI)
+            target_compile_definitions(KeysHostedProjectTests PRIVATE KEYS_BUILD_KEYSUI=1)
+            target_sources(KeysHostedProjectTests PRIVATE src/keysui/PianoRollView.cpp src/keysui/ArrangementView.cpp
+                src/CompositionTransport.cpp src/ProjectPlayback.cpp src/editing/ProjectTimeline.cpp)
+            target_link_libraries(KeysHostedProjectTests PRIVATE KeysUIViewportModel)
+        endif()
         target_link_libraries(KeysHostedProjectTests PRIVATE juce::juce_audio_processors juce::juce_audio_devices
             "${KEYS_CORE_AUDIO_KIT}" "-framework CoreFoundation" juce::juce_recommended_config_flags)
         add_test(NAME KeysHostedProjectTests COMMAND KeysHostedProjectTests)

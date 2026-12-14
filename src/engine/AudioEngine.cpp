@@ -383,8 +383,9 @@ void AudioEngine::render(AudioBlock block, std::uint32_t first, std::uint32_t en
 {
     if (!active || !running || first == end || active->tracks.empty())
         return;
-    for (auto& bus : active->buses)
-        std::fill(bus.buffer.begin() + first, bus.buffer.begin() + end, Stereo{});
+    if (!active->hasTrackInserts)
+        for (auto& bus : active->buses)
+            std::fill(bus.buffer.begin() + first, bus.buffer.begin() + end, Stereo{});
 
     const auto inputAt = [&](int channel, std::uint32_t frame)
     {
@@ -415,6 +416,12 @@ void AudioEngine::render(AudioBlock block, std::uint32_t first, std::uint32_t en
             }
             else if (hasInstrument)
                 signal.left = signal.right = instrumentSample(path, runtime);
+            if (path.inserts)
+            {
+                path.insertScratch[frame] = signal.left;
+                path.insertScratch[active->capacity + frame] = signal.right;
+                continue;
+            }
             const auto gain = runtime.gain.step();
             const auto trim = index < block.trackTrim.size() ? block.trackTrim[index] : Stereo{1, 1};
             signal.left *= gain.left * trim.left;
@@ -424,6 +431,41 @@ void AudioEngine::render(AudioBlock block, std::uint32_t first, std::uint32_t en
         }
     }
 
+    if (!active->hasTrackInserts)
+        renderBuses(block, first, end, meter);
+}
+
+void AudioEngine::renderInserts(AudioBlock block, MeterFrame& meter) noexcept
+{
+    for (std::size_t index = 0; index < active->tracks.size(); ++index)
+    {
+        auto& path = active->tracks[index];
+        if (!path.inserts || !path.audible)
+            continue;
+        auto* left = path.insertScratch.data();
+        auto* right = left + active->capacity;
+        if (!path.inserts->process(left, right, block.frames))
+        {
+            if (block.failedInserts)
+                *block.failedInserts |= std::uint32_t{1} << index;
+            path.delay.reset();
+            continue;
+        }
+        auto& runtime = tracks[trackSlots[index]];
+        auto& bus = active->buses[path.bus].buffer;
+        const auto trim = index < block.trackTrim.size() ? block.trackTrim[index] : Stereo{1, 1};
+        for (unsigned frame = 0; frame < block.frames; ++frame)
+        {
+            const auto gain = runtime.gain.step();
+            const Stereo signal {left[frame] * gain.left * trim.left, right[frame] * gain.right * trim.right};
+            peak(meter.track[index].peak, signal);
+            accumulate(bus[frame], path.delay.exchange(signal));
+        }
+    }
+}
+
+void AudioEngine::renderBuses(AudioBlock block, std::uint32_t first, std::uint32_t end, MeterFrame& meter) noexcept
+{
     for (std::size_t index = 0; index < active->buses.size(); ++index)
     {
         auto& path = active->buses[index];
@@ -507,6 +549,18 @@ ProcessResult AudioEngine::process(AudioBlock block, std::span<const TimedEvent>
     MeterFrame meter;
     if (!stopping)
     {
+        const bool hasInserts = active && active->hasTrackInserts && block.frames != 0;
+        if (hasInserts)
+        {
+            for (auto& path : active->tracks)
+                if (path.inserts)
+                {
+                    std::fill_n(path.insertScratch.data(), block.frames, 0.0f);
+                    std::fill_n(path.insertScratch.data() + active->capacity, block.frames, 0.0f);
+                }
+            for (auto& bus : active->buses)
+                std::fill_n(bus.buffer.data(), block.frames, Stereo{});
+        }
         auto remaining = commands.readable();
         Event command{};
         while (remaining-- > 0 && commands.pop(command))
@@ -521,6 +575,11 @@ ProcessResult AudioEngine::process(AudioBlock block, std::span<const TimedEvent>
             cursor = event.frame;
         }
         render(block, cursor, block.frames, meter);
+        if (hasInserts && running)
+        {
+            renderInserts(block, meter);
+            renderBuses(block, 0, block.frames, meter);
+        }
     }
 
     if (active)

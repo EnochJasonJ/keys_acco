@@ -40,7 +40,7 @@
 }
 
 .comp-clip-links label { display: grid; gap: 4px; }
-.comp-assignment-dialog {
+.comp-assignment-dialog, .comp-quantize-dialog {
   max-width: min(390px, calc(100vw - 32px));
   color: #e2e2e6;
   background: #303034;
@@ -48,8 +48,16 @@
   border-radius: 5px;
   padding: 16px;
 }
-.comp-assignment-dialog::backdrop { background: rgb(0 0 0 / 55%); }
-.comp-assignment-dialog h3 { margin-top: 0; }
+:is(.comp-assignment-dialog, .comp-quantize-dialog)::backdrop { background: rgb(0 0 0 / 55%); }
+:is(.comp-assignment-dialog, .comp-quantize-dialog) h3 { margin-top: 0; }
 
-.comp-assignment-dialog label { display: grid; gap: 3px; margin-block: 8px; }
+:is(.comp-assignment-dialog, .comp-quantize-dialog) label { display: grid; gap: 3px; margin-block: 8px; }
 .comp-assignment-dialog select { width: 100%; }
+.comp-quantize-dialog input {
+  font: inherit;
+  color: var(--ink);
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 3px 5px;
+}

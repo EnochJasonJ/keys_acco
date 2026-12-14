@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ClipIdentity.h"
 #include "StyleTimeline.h"
 #include <juce_core/juce_core.h>
 #include <algorithm>
@@ -13,9 +14,6 @@ namespace keys::project
 {
 enum class TrackId : std::uint32_t {};
 enum class BusId : std::uint32_t {};
-enum class ContentId : std::uint32_t {};
-enum class RevisionId : std::uint32_t {};
-enum class InstanceId : std::uint32_t {};
 enum class PlacementId : std::uint32_t {};
 enum class SceneId : std::uint32_t {};
 enum class PluginId : std::uint32_t {};

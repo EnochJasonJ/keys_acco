@@ -19,9 +19,10 @@ async function getCatalog(action: 'status' | 'scan') {
   return result;
 }
 
-export function PluginBrowser({ close, selectInstrument }: {
+export function PluginBrowser({ close, selectInstrument, selectBuiltIn }: {
   close: () => void;
   selectInstrument?: (plugin: Plugin) => void;
+  selectBuiltIn?: (instrument: 'bass' | 'drums') => void;
 }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [error, setError] = useState('');
@@ -69,7 +70,7 @@ export function PluginBrowser({ close, selectInstrument }: {
   return <main className="plugin-browser">
     <header>
       <button onClick={close}>{selectInstrument ? 'Back to MIDI Project' : 'Back to Arranger'}</button>
-      <h2>{selectInstrument ? 'Instrument Browser' : 'Plugin Browser'}</h2>
+      <h2>{selectBuiltIn ? 'Create Instrument Track' : selectInstrument ? 'Instrument Browser' : 'Plugin Browser'}</h2>
       <button disabled={!catalog || catalog.running} onClick={() => void scan()}>{catalog?.cached ? 'Rescan' : 'Scan plugins'}</button>
     </header>
     <div className="plugin-filters">
@@ -82,6 +83,10 @@ export function PluginBrowser({ close, selectInstrument }: {
         <option value="">All types</option><option value="instrument">Instruments</option><option value="effect">Effects</option>
       </select>}
     </div>
+    {selectBuiltIn && !format && <div className="plugin-filters" aria-label="Built-in instruments" role="group">
+      {(['bass', 'drums'] as const).filter(item => item.includes(needle)).map(item =>
+        <button key={item} onClick={() => selectBuiltIn(item)}>{item === 'bass' ? 'Built-in Bass' : 'Built-in Drums'}</button>)}
+    </div>}
     <p role="status" title={catalog?.candidate}>{progress}</p>
     {(error || catalog?.cacheError) && <p role="alert">{error || catalog?.cacheError}</p>}
     {!!catalog?.failures.length && <details>

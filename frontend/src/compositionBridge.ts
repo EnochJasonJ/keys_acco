@@ -11,17 +11,19 @@ export type CompositionState = {
   hostedInstrument?: { loading: boolean; ready: boolean; generation: number;
     status?: 'restoring' | 'loading' | 'missing' | 'failed' | 'ready' | 'bypassed' | 'pending' | 'none'; error: string; name: string; vendor: string;
     format: string; bypass: boolean; fallback: string };
-  track: number; clip: MidiClip | null; clipboard: boolean; canUndo: boolean; canRedo: boolean; playing: boolean;
+  track: number; placement?: number; clip: MidiClip | null; clipboard: boolean; canUndo: boolean; canRedo: boolean; playing: boolean;
 };
 export type Action =
   | { action: 'get' | 'save' | 'saveAs' | 'link' | 'undo' | 'redo' | 'play' | 'stop' }
   | { action: 'new' | 'open'; discard?: boolean }
   | { action: 'track'; instrument: 'bass' | 'drums'; name?: string }
+  | { action: 'track'; instrument: 'plugin'; format: string; identifier: string }
   | { action: 'clip'; bars: number; name?: string }
-  | { action: 'select'; track: number; clip?: number }
+  | { action: 'select'; track: number; clip?: number; placement?: number }
   | { action: 'insert'; tick: number; length: number; pitch: number; velocity: number }
   | { action: 'adjust'; ids: number[]; start: number; end: number; pitch: number; velocity?: number }
-  | { action: 'copy' | 'cut' | 'delete' | 'quantize' | 'duplicate'; ids: number[]; grid?: number }
+  | { action: 'copy' | 'cut' | 'delete' | 'duplicate'; ids: number[]; grid?: number }
+  | { action: 'quantize'; ids: number[]; grid: number; strength?: number; swing?: number }
   | { action: 'paste'; tick: number }
   | { action: 'independent' }
   | { action: 'instrumentEditor' | 'retryInstrument'; track: number; generation: number }
@@ -85,12 +87,13 @@ export async function arrangerAssignment(
 
 export type ArrangerPart = {
   id: number; name: string; instrument: string; hosted: boolean; removable: boolean;
+  legacyLane?: 0 | 1;
   gain: number; pan: number; mute: boolean; solo: boolean; repeat: boolean;
   chordFollow: boolean; sourceRoot: number;
 };
 export type ArrangerPartState = {
   capable?: boolean; enabled?: boolean; attached?: boolean; pending?: number;
-  styleGeneration: number; rows: ArrangerPart[]; canUndo: boolean; canRedo: boolean;
+  styleGeneration: number; styleEpoch: number; rows: ArrangerPart[]; canUndo: boolean; canRedo: boolean;
   parts?: { id: number; state: string; error: string }[];
 };
 export async function arrangerParts(section: number, action = 'status', styleGeneration?: number,

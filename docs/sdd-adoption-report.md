@@ -1,0 +1,105 @@
+# Keys spec-driven development adoption report
+
+**Recommendation:** Approve a documentation-only pilot with GitHub Spec Kit **v1.4.4**, its built-in Codex integration in manual skill mode, and two small Keys-local skills. Generate and inspect tooling in an isolated temporary directory before copying approved files. Preserve AGENTS.md as the repository instruction entry point. This report is a proposal. No tooling was installed, no feature spec was generated, and no application tests were rerun.
+
+## Repository assessment
+
+Observed on 2026-11-24 on `handoff/keys-stage5-complete` at `1503e47`. Recent checkpoints include Arranger part assignment and management (`1503e47`), gated hosted rendering (`e07704c`), the shared clock trace (`413d1d9`), schema-3 parts (`3110f0a`), and Project per-track ownership, rendering and scheduling (`0bab450`, `e32e1e1`, `fde412c`). Independent architecture, real-time, and UX reviewers inspected source without edits.
+
+| Area | Current evidence and discrepancy |
+|---|---|
+| Working tree | 18 tracked files modified and five pre-existing untracked files before this report. Three strands overlap in the tree. The named Arranger lane fix changes the React grid and the native metadata projection. The MT Power Drum Kit change touches the shared loader, preview, Arranger, and regression fixture. The earlier instrument picker changes span Composition and React. `CompositionHosted.cpp` contains both MT and picker work. Preserve these separately and leave existing documents and the AU project fixture untouched. Any later checkpoint needs explicit approval and hunk review. |
+| Handoff age | Handoff 00/07/08 and the historical state section of AGENTS.md predate hosting and quit protection. Handoff 01 describes a separate preview callback. `DeviceRender.h` and `Main.cpp` now show one registered JUCE callback with mutually exclusive legacy/preview dispatch and control-side quiescence. Keep historical docs and use this inventory and later audits for present state. |
+| Playback and ownership | The production Arranger owns section timing. Gated enhanced playback consumes its trace through prepared plans and the existing mixer. MainView, StyleInstrumentOwner and Composition own their independent state and processor lifetimes. MIDI Project auditions the selected clip. Stage 6C.1–6C.3 supply a headless Arrangement path and per-track ownership. Stage 6C.4 desktop transport and a production Session launcher remain outside scope. |
+| Persistence | `.keysstyle` reads schema 1–3 and writes schema 2 for legacy-only styles or schema 3 for parts. Older readers need not understand schema 3. `.keysproject` remains schema 1 and saves independently. Stage 4 sends the legacy bar grid to React. The uncommitted visibility fix adds bounded part metadata to that projection, with no preset blobs or note previews and no disk schema change. See `StyleFile.h`, `ProjectDocument.h`, `Main.cpp::webStyle`, and `frontend/src/Arrange.tsx`. |
+| Pending Arranger and MT acceptance | Timeline lanes are currently per Part ID, and clicking one selects the inspector section. The read-only piano roll still shows the armed legacy Drums/Bass lane. Inspector removal exists and replacement routes through MIDI Project. MT AU exposes eight fixed stereo outputs and MIDI output. The dirty fix folds 16 channels to stereo and reserves MIDI swap storage in preview/gated Arranger. The separate `ProjectPlayback.cpp` path still rejects MIDI-producing plugins. Prior off-device MT testing confirmed load/process but measured silence. Audible verification after the vendor's START screen remains open. |
+| Qualification | Stage 4 includes chunk-boundary gain/pan, while the design proposed gain ramps. Preserve the shipped and proposed behavior as separate facts. Stage 4's short mixed-plugin matrix measured a simulated JUCE device with combined vendor/host time. Full audible workflow, real editor interaction, same-class presets and hardware deadline/underrun qualification remain open. Keep the capability gate. |
+| Builds and testing | C++20, CMake, pinned JUCE 8.0.12 and React/Vite. CMake has eight suites on supported macOS configurations. Five test options default OFF. No repository GitHub Actions directory or committed Playwright harness was found. Earlier Release and sanitizer results are historical, not from this review. Use native fixtures, both desktop variants, TypeScript/Vite and manual tests as appropriate. See the [test handoff](engineering-handoff/06-TESTING-AND-BENCHMARKS.md) and [Stage 4 audit](audits/live-arranger-parts-stage4.md). |
+
+## Spec Kit setup for approval
+
+Local `codex --version` reports **0.172.0**. The pinned Spec Kit Codex documentation describes repo-scoped `.agents/skills/speckit-*/SKILL.md`, dollar-prefixed invocation and optional native events in `.codex/config.toml`. Its documented dispatch behavior references Codex CLI 0.165.0. This is a reasonable compatibility basis for manual skills, with discovery and execution still to be smoke-tested after approval. No CLI upgrade is proposed. Node is available; `uv` was not on PATH. Check Python 3.11+ and Git. No Spec Kit dirs existed in Keys before this report. [Pinned release](https://github.com/github/spec-kit/releases/tag/v1.4.4) · [Installation](https://github.com/github/spec-kit/blob/v1.4.4/docs/installation.md) · [Codex integration](https://github.com/github/spec-kit/blob/v1.4.4/docs/integrations/codex.md)
+
+Official brownfield setup documents `init --here --force`; it can replace conflicting managed files. With this dirty tree, use the supported fresh-directory initialization outside Keys and review the generated artifacts first. Expect shared `.specify/` templates, scripts, integration metadata and a constitution seed, plus Codex skills. Inspect the actual inventory, permissions, network/subprocess behavior, symlinks, hooks, and any `.codex` output. Leave events disabled and omit Git extensions, community catalogs, presets, workflow dispatch and integrations beyond Codex. Record the release tag, resolved source commit and package/environment evidence. The release endpoint reports the tag as mutable, so verify its commit before each approved install. [Existing-project guide](https://github.com/github/spec-kit/blob/v1.4.4/docs/how-to/existing-projects.md) · [Pinned init implementation](https://github.com/github/spec-kit/blob/v1.4.4/src/specify_cli/command_init.py)
+
+After separate approval for external tools and their dependencies, use these commands. If `uv` is absent and Homebrew is the approved existing package manager, use `brew install uv` as a separately approved prerequisite. Installation needs network access to GitHub/Python dependency sources, a writable user tool/cache location, and temporary-directory writes. Use an approved network and write permission for each step. Do not use sudo or grant broad shell access.
+
+```sh
+codex --version
+python3 --version
+git ls-remote https://github.com/github/spec-kit.git refs/tags/v1.4.4 'refs/tags/v1.4.4^{}'
+uv tool install specify-cli --from git+https://github.com/github/spec-kit.git@v1.4.4
+specify version
+specify init --help
+keys_spec_preview=$(mktemp -d "${TMPDIR:-/tmp}/keys-spec-kit.XXXXXX")
+specify init "$keys_spec_preview/preview" --integration codex --script sh --non-interactive --integration-options="--events false"
+find "$keys_spec_preview/preview" -type f -print | sort
+find "$keys_spec_preview/preview" -type l -print
+```
+
+Stop if the resolved commit differs from the reviewed source, the pinned CLI flags differ, or unexpected hooks/configuration appear. Run `specify integration status` from the preview and verify the metadata and command discovery before copying. Before copying anything, compare manifests and inspect generated shell scripts and skills. After the scaffold review and explicit approval to write it into Keys, copy only the reviewed paths, with overwrite protection. In the same shell:
+
+```sh
+cd /Users/enochjasonj/Developer/Audio/Keys
+git status --short --branch
+test ! -e .specify && test ! -L .specify &&
+test ! -e .agents && test ! -L .agents &&
+cp -R "$keys_spec_preview/preview/.specify" .specify &&
+mkdir .agents &&
+cp -R "$keys_spec_preview/preview/.agents/skills" .agents/skills
+git status --short --untracked-files=all
+git diff -- AGENTS.md
+git diff --check
+```
+
+If these paths already exist, review each collision instead of running the copy. Restart Codex and check skill discovery and a documentation-only invocation in the temporary project. Review the generated constitution before treating it as a policy. Git branching and narrowly scoped checkpointing remain deliberate Keys operations. A separate Git approval is needed for adopting or committing changes. Never run setup over uncommitted files with force. Keep AGENTS.md intact. If approved later, a short link from it to the constitution can orient contributors.
+
+### Proposed layout
+
+- `AGENTS.md` and `DESIGN.md` remain the repository engineering and UI entry points.
+- `.specify/memory/constitution.md` holds the approved governing principles. `.specify/templates/` and `.specify/scripts/` hold reviewed upstream tooling, managed as a separately reviewable vendor update. Keep generated integration metadata needed by the CLI.
+- `.agents/skills/speckit-*/` holds the reviewed Codex integration. `.agents/skills/keys-audio-engineering/SKILL.md` and `.agents/skills/keys-daw-ux/SKILL.md` are local proposed additions.
+- `specs/<number>-<slug>/` contains `spec.md`, `plan.md`, `tasks.md`, and relevant research, contracts or acceptance notes. Track approval references in the artifacts. Keep historical designs and audits in `docs/designs/` and `docs/audits/`.
+- Retain the approved spec and decisions with affected code. Supersede decisions explicitly. Exclude credentials, run logs, temporary traces, proprietary fixtures and plugin state.
+
+## Minimal skills and their boundaries
+
+| Need | Recommendation |
+|---|---|
+| Requirements and architectural alternatives | Use Spec Kit specify/clarify/plan/analyze. Ask only about choices that affect the spec. Ask independent reviewers to check source evidence, risks and rollback before plan approval. Superpowers brainstorming and writing-plans duplicate these stages and can introduce another plan location and branching workflow. |
+| TDD and systematic debugging | Keep a focused failing reproduction and native fixture for an approved behavior change or regression. Reuse the evidence-first method in Superpowers systematic-debugging as a reading reference. Its full TDD instructions include deleting existing work in some cases, which conflicts with preservation. Its full suite also brings automatic workflow activation, execution and review conventions. Defer all installation. [Superpowers v7.0.2](https://github.com/obra/superpowers/releases/tag/v7.0.2) · [Debugging](https://github.com/obra/superpowers/blob/v7.0.2/skills/systematic-debugging/SKILL.md) · [TDD](https://github.com/obra/superpowers/blob/v7.0.2/skills/test-driven-development/SKILL.md) · [Review](https://github.com/obra/superpowers/blob/v7.0.2/skills/requesting-code-review/SKILL.md) |
+| Code review and performance | Use independent read-only reviewers on approved diffs and the Keys audio skill for sample scheduling, ownership and qualification. Prefer existing Engine/Project fixtures and matched device measurements. A review skill must not modify files or report an unrun benchmark. |
+| Frontend testing | If the first approved plan needs recurring UI-flow coverage, propose a separately approved, version-pinned `@playwright/test` dev dependency and one browser first. Use a deterministic JUCE bridge stub for timeline interactions, revisions and accessibility, plus macOS WKWebView acceptance for real bridge/editor behavior. Playwright browser downloads and traces require approved network/cache access and controlled fixture data. Skip multi-agent planner/generator/healer scaffolding to keep ownership of specs and assertions in Keys. [Playwright browsers](https://playwright.dev/docs/browsers) · [Test agents](https://playwright.dev/docs/test-agents) · [Release notes](https://playwright.dev/docs/release-notes) |
+| OpenAI catalog | Already exposed system skills include skill-creator and skill-installer. Local user-level skill inventory has `.system` and Impeccable, with additional app/plugin skills surfaced by the session. No catalog import. OpenAI's curated Playwright CLI skill serves ad hoc browser automation, distinct from Playwright Test. Its Bash wrapper auto-invokes unpinned `npx --yes --package @playwright/cli`. Defer it rather than grant implicit downloads. Selective future use requires pinned source, wrapper and dependencies reviewed separately. [OpenAI Skills catalog](https://github.com/openai/skills) · [Wrapper source](https://github.com/openai/skills/blob/main/skills/.curated/playwright/scripts/playwright_cli.sh) |
+| Visual quality | Keep the installed Impeccable 4.10.0 for a scoped visual or interaction review. It supplies visual guidance, context and screenshot workflows. The local launcher returned a permission error in earlier work, and its instructions describe downloading a binary if missing. Use the reviewed Markdown, existing DESIGN.md and available desktop observations if the launcher is inaccessible. Deploy no hooks, downloaded binaries, source assets or project-context changes without approval. |
+
+## Draft constitution v0.1
+
+1. **Native audio authority.** Native C++ owns audio, MIDI scheduling, document validation and persistence. React issues versioned intent and presents canonical native state. Maintain one authoritative clock per playback domain. Keep Live Arranger launch timing independent of audition and future Arrangement transport.
+2. **Real-time boundaries.** Keys-owned callbacks perform bounded, prepared work. No heap allocation or destruction of large objects, blocking locks, file/network I/O, logging, UI, plugin creation/destruction, reconfiguration or state capture. Preserve the single registered device callback. Review JUCE and vendor behavior separately. Specify queue exhaustion, buffer overflow, silence/fallback and recovery. Verify sample-offset ordering, note and sustain cleanup, and retirement on stop, loop, route or device change.
+3. **Performance budget.** Design for the lowest practical latency, CPU and memory. Before implementation, agree workload and numerical regression budgets against a measured baseline. Capture rate, buffer, device, build, OS, plugin/preset and measurement duration. Report callback p50/p95/p99/max, deadlines and underruns, CPU, steady and peak RSS, and tracked allocations. Distinguish host from vendor cost where measurable. Headless evidence and real-device qualification are separate gates.
+4. **Plugin ownership and documents.** One independently prepared processor/editor relationship per independently editable instrument instance. Detach and quiesce before destruction, close editors first, and reject stale async loads. Retain unresolved identities and opaque state. Keep style/project independent, compatible and atomically saved. A schema evolution needs an explicitly approved migration, fallback/rollback plan and old/new round trips.
+5. **Musician-centered UX.** Use a consistent selection and transport model across lanes, clip editor, mixer and inspector. Support keyboard focus, undo, accessible labels and credible disabled/loading/failure states. Each visible action must have verified behavior or an explicitly identified reason it is unavailable. Reuse the existing design system and native authorities.
+6. **Evidence and approval.** Approve the problem specification and technical plan before application implementation. Architecture, persistence, capability-gate and scope changes require explicit user approval. Map requirements to automated regressions and manual acceptance, including fault cases and existing workflows. Keep small reversible checkpoints. Preserve dirty and untracked work, disclose unverified evidence and keep historical records. AGENTS.md remains in force. Amend this constitution only through a reviewed change with explicit approval.
+
+## Repository-local skill proposals
+
+**`keys-audio-engineering`** — Invoke during planning, implementation or review of approved live timing, render plans, plugin hosting, MIDI routing or device changes. Start with AGENTS.md, [audio handoff](engineering-handoff/03-AUDIO-ENGINE.md), [engine testing](engineering-handoff/06-TESTING-AND-BENCHMARKS.md), and the relevant Stage 3/4 or 6C audit. Trace from `DeviceRender` through the actual clock, handoff and renderer. List producer/consumer ownership, detach sequence, per-voice cleanup and callback budgets. Exercise deterministic block-boundary and failure cases, compare CPU/RSS and callback outcomes across the approved matrix, and record exactly what device and vendor behavior was qualified. No helper scripts required.
+
+**`keys-daw-ux`** — Invoke for approved timeline, piano roll, selection, mixer, shortcut or inspector changes and interactive acceptance reviews. Read DESIGN.md, [frontend bridge handoff](engineering-handoff/05-FRONTEND-AND-BRIDGE.md), [Stage 4 audit](audits/live-arranger-parts-stage4.md) and the approved feature artifacts. Trace which native ID owns selection and mutation, then verify lane/inspector/editor coherence, keyboard/context menu parity, undo/redo, focus, accessibility, save/reopen and missing-plugin states. Use Impeccable only for visual scope, and separate browser fixtures from embedded desktop verification. No helper scripts required.
+
+These are proposed Markdown skills with name and trigger description in front matter. They advise within their domain and confer no authority to run external tooling, choose an architecture, or start implementation.
+
+## First specification — Arranger DAW Experience
+
+**Desired outcome:** A musician can see, select, edit and manage Arranger MIDI clips in the style, without repeatedly opening MIDI Project, while existing styles and live behavior continue to work.
+
+1. **Specify and clarify.** Document today's assigned-part/legacy piano-roll mismatch. Distinguish remove placement, clear notes, delete instrument and restore legacy override. Capture mouse, keyboard, context menu and screen-reader paths. Define what a clip preview shows relative to trimming, repeats and section boundaries. Specify standalone save/reopen, stale edits, selection after deletion/undo, and what can change while playing.
+2. **Plan a bounded first slice.** Consider unified selection using section and Part ID, MIDI note previews, direct remove with undo, and reuse of existing piano-roll gestures behind native validation. Compare section-local editable parts against persistent instrument tracks and section clip references. The latter raises explicit identity, sharing, routing, preset ownership and migration decisions. Different presets must remain independent. Present trade-offs and do not assume a new schema. Investigate mixer grouping, performance and piano-roll reuse in the plan.
+3. **Approve spec and technical plan.** Request explicit decisions on persistent tracks, linked vs independent clips, shared legacy bars, preset ownership, editable-during-play policy, older reader support, and measurable performance envelopes. Keep the engine, gate and Stage 6C.4 scope as they stand. Run the Keys skills and independent read-only reviewers at the relevant review gates.
+4. **Map tasks to evidence.** Require a selectable visible clip and its actual notes, stable selection across surfaces, create/edit/move/trim/duplicate/delete where approved, predictable undo and keyboard focus, safe native save/reopen without the source Project, and legible mixer/plugin readiness. Include malformed/legacy styles, missing plugins, duplicate instances, section transitions, dense clips, audio cleanup and device restart. Validate real interaction in the bundled app and compare device performance at 44.1/48 kHz × 128/256/512 where supported.
+5. **Execute manually in sequence after approval.** In Codex chat, use `$speckit-constitution` for initial adoption, then `$speckit-specify`, `$speckit-clarify`, `$speckit-plan`, `$speckit-tasks` and `$speckit-analyze`. Review each artifact. Invoke `$speckit-implement` only after the spec and plan are approved and implementation is authorized. Use `$speckit-converge` to compare output against the approvals. Check newly proposed tasks for scope before executing them. [Pinned specification workflow](https://github.com/github/spec-kit/blob/v1.4.4/README.md#spec-driven-development)
+
+### First decisions for approval
+
+Approve or revise the constitution and temporary Codex-only pilot. Confirm the package manager and whether to checkpoint the three existing change strands separately before adoption. Defer third-party skills and browser dependencies until an approved plan needs them. Approve the Arranger DAW Experience specification scope separately from any architectural migration or implementation.

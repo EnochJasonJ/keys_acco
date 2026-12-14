@@ -81,12 +81,12 @@ juce::var PluginRegistry::status() const
         {"revision", revision}, {"items", displayItems}, {"failures", failures}});
 }
 
-juce::String PluginRegistry::descriptionFor(const juce::String& format, const juce::String& id) const
+juce::String PluginRegistry::descriptionFor(const juce::String& format, const juce::String& id, bool instrument) const
 {
     const std::scoped_lock guard(mutex);
     for (const auto& plugin : plugins)
         if (plugin["format"].toString() == format && plugin["id"].toString() == id
-            && static_cast<bool>(plugin["instrument"]))
+            && static_cast<bool>(plugin["instrument"]) == instrument)
             return plugin["description"].toString();
     return {};
 }

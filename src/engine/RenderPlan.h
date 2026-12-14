@@ -25,6 +25,21 @@ struct HostedSourceLayout
     float trim = 1.0f;
 };
 
+class TrackInsertProcessor
+{
+public:
+    virtual ~TrackInsertProcessor() = default;
+    virtual bool process(float* left, float* right, unsigned frames) noexcept = 0;
+};
+
+struct PreparedTrackInserts
+{
+    project::TrackId track;
+    // Borrowed until the plan has been retired and collected.
+    TrackInsertProcessor* processor;
+    std::uint32_t intrinsicLatency;
+};
+
 struct PrepareOptions
 {
     std::uint32_t sampleRate = 48000;
@@ -34,6 +49,7 @@ struct PrepareOptions
     std::span<const TrackDelay> testTrackLatency {};
     std::span<const BusDelay> testBusLatency {};
     std::span<const HostedSourceLayout> hostedSources {};
+    std::span<const PreparedTrackInserts> trackInserts {};
 };
 
 struct Stereo { float left = 0, right = 0; };
@@ -97,6 +113,8 @@ private:
         unsigned hostedChannels;
         Stereo gain;
         Delay delay;
+        TrackInsertProcessor* inserts = nullptr;
+        std::vector<float> insertScratch;
     };
 
     struct BusPath
@@ -113,6 +131,7 @@ private:
     std::uint32_t sampleRate = 0;
     std::uint32_t capacity = 0;
     std::uint32_t rampFrames = 0;
+    bool hasTrackInserts = false;
     std::array<float, 128> pitchSteps {};
     float kickStep = 0, kickDecay = 0, snareDecay = 0, hatDecay = 0;
     LatencyPlan latencyPlan;

@@ -20,7 +20,7 @@ public:
     {
         std::unique_ptr<ProjectTimeline> timeline;
         juce::String error;
-        std::size_t unsupportedPlacements = 0;
+        std::size_t unsupportedPlacements = 0, unsupportedControllers = 0;
     };
 
     static Preparation prepare(const project::ProjectDocument&, unsigned sampleRate, unsigned bpm);
@@ -43,6 +43,8 @@ public:
 
     std::size_t trackCount() const noexcept { return tracks.size(); }
     std::uint32_t endTick() const noexcept { return length; }
+    std::uint32_t projectTick(std::uint64_t projectSample) const noexcept;
+    bool hasNotes(std::size_t index) const noexcept { return tracks[index].hasNotes; }
     std::uint64_t samplePosition() const noexcept { return sample; } // Unwrapped within a run.
     bool playing() const noexcept { return running; }
     bool needsCleanup() const noexcept { return draining; }
@@ -59,7 +61,7 @@ private:
         std::vector<Entry> events;
         std::size_t cursor = 0, inspected = 0;
         std::uint64_t generation = 0, nextGeneration = 0;
-        bool failed = false;
+        bool failed = false, hasNotes = false;
     };
 
     ProjectTimeline(unsigned rate, unsigned bpm);

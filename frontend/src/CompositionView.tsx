@@ -22,9 +22,8 @@ export function CompositionView({ close, destination }: { close: () => void; des
   const [grid, setGrid] = useState(240);
   const [zoom, setZoom] = useState(0.12);
   const [selected, setSelected] = useState(new Set<number>());
-  const [instrument, setInstrument] = useState<'bass' | 'drums'>('bass');
   const [bars, setBars] = useState(2);
-  const [pickingInstrument, setPickingInstrument] = useState(false);
+  const [pickingInstrument, setPickingInstrument] = useState<'create' | 'replace' | null>(null);
   const [playing, setPlaying] = useState(false);
   const [discard, setDiscard] = useState<'new' | 'open'>();
   const [submitting, setSubmitting] = useState(false);
@@ -32,6 +31,8 @@ export function CompositionView({ close, destination }: { close: () => void; des
   const cursor = useRef(0);
   const current = useRef<CompositionState | undefined>(undefined);
   const live = useRef(true);
+  const quantizeDialog = useRef<HTMLDialogElement>(null);
+  const quantizeSelection = useRef<{ target: ClipTarget; ids: number[]; grid: number }>(null);
 
   const [assignment, setAssignment] = useState<AssignmentStatus>();
   const [assignmentPending, setAssignmentPending] = useState(false);
@@ -114,7 +115,11 @@ export function CompositionView({ close, destination }: { close: () => void; des
     current.current = next;
     setState(next);
     setPlaying(next.playing);
-    if (switched) { setSelected(new Set()); cursor.current = 0; }
+    if (switched) {
+      quantizeDialog.current?.close();
+      setSelected(new Set());
+      cursor.current = 0;
+    }
     else {
       const existing = new Set(next.clip?.notes.map(note => note[0]));
       setSelected(previous => new Set([...previous].filter(id => existing.has(id))));
@@ -161,7 +166,8 @@ export function CompositionView({ close, destination }: { close: () => void; des
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (pickingInstrument || offered || event.defaultPrevented || event.isComposing || shortcut(event.target)) return;
+      if (pickingInstrument || offered || quantizeDialog.current?.open
+        || event.defaultPrevented || event.isComposing || shortcut(event.target)) return;
       const meta = event.metaKey || event.ctrlKey;
       const key = event.key.toLowerCase();
       let action: Action | undefined;
@@ -189,10 +195,17 @@ export function CompositionView({ close, destination }: { close: () => void; des
   });
 
   const hosted = state?.hostedInstrument;
-  if (pickingInstrument && state) return <PluginBrowser close={() => setPickingInstrument(false)}
+  if (pickingInstrument && state) return <PluginBrowser close={() => setPickingInstrument(null)}
+    selectBuiltIn={pickingInstrument === 'create' ? instrument => {
+      setPickingInstrument(null);
+      void send({ action: 'track', instrument });
+    } : undefined}
     selectInstrument={plugin => {
-      setPickingInstrument(false);
-      void send({ action: 'loadInstrument', track: state.track, generation: hosted?.generation ?? 0, format: plugin.format, identifier: plugin.id });
+      setPickingInstrument(null);
+      if (pickingInstrument === 'create')
+        void send({ action: 'track', instrument: 'plugin', format: plugin.format, identifier: plugin.id });
+      else
+        void send({ action: 'loadInstrument', track: state.track, generation: hosted?.generation ?? 0, format: plugin.format, identifier: plugin.id });
     }} />;
 
   return <main className="composition">
@@ -263,14 +276,34 @@ export function CompositionView({ close, destination }: { close: () => void; des
             onClick={() => void changeAssignment('Commit')}>{replace ? 'Confirm replacement' : 'Add Part'}</button>}
       </div>
     </dialog>}
+    <dialog ref={quantizeDialog} className="comp-quantize-dialog" aria-labelledby="quantize-title">
+      <form key={state?.epoch} onSubmit={event => {
+        event.preventDefault();
+        const selection = quantizeSelection.current;
+        if (!selection || noteDisabled) return;
+        const values = new FormData(event.currentTarget);
+        quantizeDialog.current?.close();
+        void send({
+          action: 'quantize', ids: selection.ids, grid: selection.grid,
+          strength: Number(values.get('strength')), swing: Number(values.get('swing'))
+        }, selection.target);
+      }}>
+        <h3 id="quantize-title">Quantize selected notes</h3>
+        <label>Strength (%) <input name="strength" type="number" min="0" max="100" step="1" defaultValue="100" required /></label>
+        <label>Swing (%) <input name="swing" type="number" min="0" max="100" step="1" defaultValue="0" required /></label>
+        <div className="comp-group">
+          <button type="button" onClick={() => quantizeDialog.current?.close()}>Cancel</button>
+          <button type="submit" disabled={noteDisabled}>Apply</button>
+        </div>
+      </form>
+    </dialog>
     <div className="comp-workspace">
       <aside className="comp-sidebar">
         <h3>Tracks</h3>
         <div className="comp-add">
-          <select aria-label="Instrument" value={instrument} onChange={event => setInstrument(event.target.value as 'bass' | 'drums')}>
-            <option value="bass">Bass</option><option value="drums">Drums</option>
-          </select>
-          <button disabled={disabled} onClick={() => void send({ action: 'track', instrument })}><Icon name="plus" /> Track</button>
+          <button disabled={disabled} onClick={() => setPickingInstrument('create')}>
+            <Icon name="plus" /> Instrument Track
+          </button>
         </div>
         <div className="comp-list">
           {state?.tracks.map(track => <button key={track.id} aria-pressed={track.id === state.track} disabled={disabled}
@@ -280,7 +313,7 @@ export function CompositionView({ close, destination }: { close: () => void; des
         </div>
         {Boolean(state?.pendingInstruments) && <p role="status">Pending instrument loads: {state?.pendingInstruments}</p>}
         {hosted && !!state?.track && <div className="comp-clip-links">
-          <button disabled={disabled || playing || hosted.loading} onClick={() => setPickingInstrument(true)}>Instrument</button>
+          <button disabled={disabled || playing || hosted.loading} onClick={() => setPickingInstrument('replace')}>Instrument</button>
           {hosted.loading && <span role="status">{hosted.status === 'restoring' ? 'Restoring instrument…' : 'Loading instrument…'}</span>}
           {hosted.name && <span>{hosted.name} · {hosted.format}{hosted.status === 'ready' && !hosted.bypass ? ' · Ready' : ''}</span>}
           {hosted.error && <span role="alert">
@@ -308,8 +341,8 @@ export function CompositionView({ close, destination }: { close: () => void; des
           <button disabled={disabled || !state?.track} onClick={() => void send({ action: 'clip', bars })}><Icon name="plus" /> Clip</button>
         </div>
         <div className="comp-list">
-          {state?.clips.map(entry => <button key={entry.placement} aria-pressed={entry.id === clip?.id} disabled={disabled}
-            onClick={() => void send({ action: 'select', track: state.track, clip: entry.id })}>
+          {state?.clips.map(entry => <button key={entry.placement} aria-pressed={state.placement ? entry.placement === state.placement : entry.id === clip?.id} disabled={disabled}
+            onClick={() => void send({ action: 'select', track: state.track, clip: entry.id, placement: entry.placement })}>
             <span>{entry.name}</span><small>{entry.linked ? 'Linked · ' : ''}Bar {Math.floor(entry.start / 3840) + 1}</small>
           </button>)}
         </div>
@@ -350,6 +383,11 @@ export function CompositionView({ close, destination }: { close: () => void; des
               {grids.map(value => <option key={value} value={value}>1/{3840 / value}</option>)}
             </select>
             <button disabled={noteDisabled} title="Quantize (Q)" onClick={() => void send({ action: 'quantize', ids, grid })}>Quantize</button>
+            <button disabled={noteDisabled} aria-haspopup="dialog" onClick={() => {
+              if (!clip) return;
+              quantizeSelection.current = { target: { id: clip.id, content: clip.content, revision: clip.revision }, ids, grid };
+              quantizeDialog.current?.showModal();
+            }}>Quantize options</button>
           </div>
           <label className="comp-zoom"><Icon name="zoomIn" /> <input aria-label="Horizontal zoom" type="range" min=".025" max=".4"
             step=".005" value={zoom} onChange={event => setZoom(Number(event.target.value))} /></label>

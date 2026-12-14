@@ -5,6 +5,7 @@
 #include "DeviceRender.h"
 #include "ProjectQuit.h"
 #include "project/MidiEditService.h"
+#include "project/MidiQuantize.h"
 #include "project/TakeCommitter.h"
 #include "project/ProjectFile.h"
 #include "MidiTake.h"
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <numeric>
 #include <thread>
 
 #if JUCE_MAC || JUCE_LINUX
@@ -205,6 +207,146 @@ void gesturesAndValidation()
     CHECK(apply(reedit, InsertNote{45, 60, 1, 1, 1}).status == MidiEditStatus::applied && midi(reopened).notes.back().id == 24);
 }
 
+void quantizeSwingArithmetic()
+{
+    struct Case
+    {
+        std::uint32_t tick, grid;
+        unsigned swing, strength;
+        std::uint32_t expected, length = 960, duration = 1;
+    };
+    const Case cases[] {
+        {120, 240, 0, 100, 240}, {159, 240, 100, 100, 0}, {160, 240, 100, 100, 320},
+        {399, 240, 100, 100, 320}, {400, 240, 100, 100, 480}, {119, 240, 0, 50, 59},
+        {121, 240, 0, 50, 181}, {252, 240, 50, 50, 266}, {6, 5, 50, 100, 6},
+        {1, 1, 100, 100, 1}, {399, 240, 100, 0, 399},
+        {319, 240, 100, 100, 320, 420, 100}, {405, 240, 100, 100, 440, 540, 100},
+        {0, 240, 100, 100, 0, 480, 480}
+    };
+    for (const auto& item : cases)
+    {
+        auto document = projectWith({{{7, item.tick, item.duration, 2, 60, 90}}}, item.length);
+        MidiEditService service(document);
+        const auto result = apply(service, QuantizeNotes{{7}, item.grid, item.strength, false, item.swing});
+        CHECK(result.status == (item.expected == item.tick ? MidiEditStatus::noChange : MidiEditStatus::applied));
+        const auto& note = midi(document).notes.front();
+        CHECK(note.tick == item.expected && note.id == 7 && note.length == item.duration);
+    }
+
+    for (std::int64_t grid = 1; grid <= 64; ++grid)
+        for (const unsigned swing : {0u, 1u, 25u, 50u, 75u, 99u, 100u})
+            for (std::int64_t tick = 0; tick < 7 * grid; ++tick)
+            {
+                const auto offset = (grid * swing + 150) / 300;
+                auto best = 10 * grid;
+                for (std::int64_t index = -2; index <= 9; ++index)
+                {
+                    const auto line = index * grid + (index % 2 != 0 ? offset : 0);
+                    if (std::abs(line - tick) <= std::abs(best - tick))
+                        best = line;
+                }
+                CHECK(quantizeMidiTick(tick, grid, 100, swing) == best);
+                if (swing == 0)
+                    for (const unsigned strength : {0u, 50u, 100u})
+                    {
+                        const auto delta = (((tick + grid / 2) / grid) * grid - tick) * strength;
+                        const auto previousSnap = tick + (delta + (delta < 0 ? -50 : 50)) / 100;
+                        CHECK(quantizeMidiTick(tick, grid, strength, 0) == previousSnap);
+                    }
+            }
+
+    constexpr auto limit = std::numeric_limits<std::uint32_t>::max();
+    CHECK(quantizeMidiTick(limit - 1, limit, 100, 100) == static_cast<std::int64_t>(limit) + limit / 3);
+    CHECK(quantizeMidiTick(limit, limit, 50, 100) == static_cast<std::int64_t>(limit) + (limit / 3 + 1) / 2);
+    auto large = projectWith({{{7, limit - 2, 1, 1, 60, 90}}}, limit);
+    MidiEditService largeService(large);
+    CHECK(apply(largeService, QuantizeNotes{{7}, limit, 100, false, 100}).status == MidiEditStatus::applied);
+    CHECK(midi(large).notes.front().tick == limit - 1);
+}
+
+void adjustUnorderedIds()
+{
+    // Persisted vector order is preserved across adjustments. Note and
+    // channel-event IDs share a namespace even in an unordered old project.
+    auto document = projectWith({{{17, 200, 40, 1, 60, 99}, {2, 100, 20, 2, 72, 80},
+                                  {35, 600, 100, 3, 40, 90}},
+                                 {{27, 125, 0xb2, 64, 127}, {7, 250, 0xb1, 1, 32}}});
+    MidiEditService service(document);
+    const auto before = document.clips.current(content);
+    for (const auto& ids : {std::vector<NoteId>{17, 99}, std::vector<NoteId>{17, 17}, std::vector<NoteId>{2, 27}})
+        CHECK(apply(service, AdjustNotes{ids, 8, 8, 1}).status == MidiEditStatus::invalidEdit);
+    CHECK(apply(service, AdjustNotes{{17, 2}, 0, -20, 0}).status == MidiEditStatus::invalidEdit);
+    CHECK(document.clips.current(content) == before && !service.canUndo());
+
+    CHECK(apply(service, AdjustNotes{{35, 2}, -10, -10, 2}).status == MidiEditStatus::applied);
+    const auto moved = document.clips.current(content);
+    CHECK(service.view(linked)->revision == moved);
+    CHECK(midi(document).notes[0].id == 17 && midi(document).notes[0].tick == 200);
+    CHECK(midi(document).notes[1].id == 2 && midi(document).notes[1].tick == 90 && midi(document).notes[1].pitch == 74);
+    CHECK(midi(document).notes[2].id == 35 && midi(document).notes[2].tick == 590);
+    CHECK(midi(document).events[0].id == 27 && midi(document).events[1].id == 7);
+    CHECK(service.undo().status == MidiEditStatus::applied && document.clips.current(content)->data == before->data);
+    CHECK(service.redo().status == MidiEditStatus::applied && document.clips.current(content)->data == moved->data);
+
+    auto duplicate = midi(document);
+    duplicate.events.back().id = duplicate.notes.front().id;
+    CHECK(document.clips.appendRevision(content, std::make_shared<const ClipRevision>(
+        RevisionId{99}, moved->length, std::move(duplicate))).failed());
+    CHECK(document.clips.midiIdHighWater(content) == 35 && midi(document).events[1].id == 7);
+    CHECK(apply(service, InsertNote{42, 12, 1, 64, 85}).status == MidiEditStatus::applied);
+    CHECK(midi(document).notes.back().id == 36 && document.validate().wasOk());
+}
+
+void quantizeSwingTransaction()
+{
+    auto document = projectWith({{{2, 101, 72, 3, 60, 80}, {7, 263, 132, 5, 64, 90}, {13, 450, 40, 1, 50, 99}},
+                                 {{20, 125, 0xb2, 64, 127}}});
+    auto& instance = document.clips.instances.front();
+    instance.offset = 80;
+    instance.length = 880;
+    MidiEditService service(document);
+    const auto base = target(service);
+    const auto revision = service.view(first)->revision;
+    const MidiEdit swing = QuantizeNotes{{7, 2}, 240, 50, false, 100};
+    const MidiEdit invalidGesture[]{swing, QuantizeNotes{{2}, 240, 100, false, 101}};
+    CHECK(service.commit(base, invalidGesture).status == MidiEditStatus::invalidEdit);
+    CHECK(apply(service, QuantizeNotes{{2}, 240, 100, true, 100}).status == MidiEditStatus::invalidEdit);
+    CHECK(apply(service, QuantizeNotes{{2, 999}, 240, 100, false, 100}).status == MidiEditStatus::invalidEdit);
+    CHECK(service.view(first)->revision == revision && !service.canUndo());
+
+    CHECK(service.commit(base, std::span(&swing, 1)).status == MidiEditStatus::applied);
+    CHECK(service.view(first)->revision == service.view(linked)->revision);
+    const auto& notes = midi(document).notes;
+    CHECK(notes[0].id == 2 && notes[0].tick == 50 && notes[0].length == 72);
+    CHECK(notes[0].channel == 3 && notes[0].pitch == 60 && notes[0].velocity == 80);
+    CHECK(notes[1].id == 7 && notes[1].tick == 292 && notes[1].length == 132);
+    CHECK(notes[2].id == 13 && notes[2].tick == 450 && notes[2].length == 40);
+    CHECK(midi(document).events[0].id == 20 && midi(document).events[0].status == 0xb2
+          && midi(document).events[0].tick == 125 && midi(document).events[0].data1 == 64 && midi(document).events[0].data2 == 127);
+    CHECK(instance.offset == 80 && instance.length == 880);
+    CHECK(service.commit(base, std::span(&swing, 1)).status == MidiEditStatus::staleRevision);
+    CHECK(service.undo().status == MidiEditStatus::applied);
+    CHECK(midi(document).notes[0].tick == 101 && midi(document).notes[1].tick == 263);
+    const auto undone = service.view(first)->revision;
+    CHECK(apply(service, QuantizeNotes{{7, 2}, 240, 0, false, 100}).status == MidiEditStatus::noChange);
+    CHECK(service.view(first)->revision == undone && service.canRedo() && !service.canUndo());
+    CHECK(service.redo().status == MidiEditStatus::applied);
+    CHECK(midi(document).notes[0].tick == 50 && midi(document).notes[1].tick == 292);
+
+    CHECK(service.makeIndependent(target(service, linked), fork).status == MidiEditStatus::applied);
+    CHECK(apply(service, QuantizeNotes{{7}, 240, 100, false, 100}, linked).status == MidiEditStatus::applied);
+    CHECK(midi(document).notes[1].tick == 292 && midi(document, fork).notes[1].tick == 320);
+
+    juce::TemporaryFile file(juce::File::getCurrentWorkingDirectory()
+        .getNonexistentChildFile("quantize-swing", ".keysproject"));
+    CHECK(saveProject(file.getFile(), document).wasOk());
+    const auto loaded = loadProject(file.getFile());
+    CHECK(loaded.document);
+    CHECK(midi(*loaded.document).notes[0].tick == 50 && midi(*loaded.document).notes[1].tick == 292);
+    CHECK(midi(*loaded.document, fork).notes[1].id == 7 && midi(*loaded.document, fork).notes[1].tick == 320);
+    CHECK(loaded.document->clips.find(first)->offset == 80 && loaded.document->clips.find(linked)->content == fork);
+}
+
 void linkedAndIndependent()
 {
     auto document = fixture();
@@ -364,6 +506,55 @@ void playbackHandoff()
     CHECK(block.count == 1 && block.storage[0].event.generation == 0);
     render(64, block.events());
     expectWire(49, false, 24044);
+}
+
+void deletionReleasesLoopNote()
+{
+    auto document = projectWith({{{1, 0, 960, 1, 60, 110}}});
+    document.tracks[0].instrument = Instrument::externalMidi;
+    document.tracks[0].chord = ChordMode::fixed;
+    document.tracks[0].midiOutput = "Test MIDI";
+    const std::array ports{engine::PortBinding{"Test MIDI", 20}};
+    engine::PrepareOptions options;
+    options.midiPorts = ports;
+    engine::AudioEngine engine(48000);
+    auto plan = engine::RenderPlan::prepare(document, options);
+    CHECK(engine.publish(plan.plan) == engine::PublishResult::accepted);
+    MidiEditService editor(document);
+    MidiRevisionPlayer player(track, first, 48000, 120);
+    auto prepared = PreparedMidiClip::prepare(document, first);
+    CHECK(player.publish(prepared) && player.start());
+    MidiBlock block;
+    std::array<float, 512> left{}, right{};
+    const auto render = [&](unsigned frames)
+    {
+        guardRender(player, frames, block);
+        const auto count = heapOperations;
+        inCallback = true;
+        const auto rendered = engine.process({left.data(), right.data(), frames}, block.events());
+        inCallback = false;
+        CHECK(rendered == engine::ProcessResult::ok && count == heapOperations);
+    };
+    render(64);
+    engine::ExternalNote note{};
+    CHECK(engine.readExternal(note) && note.pitch == 60 && note.velocity != 0 && note.sample == 0);
+    CHECK(apply(editor, DeleteNotes{{1}}).status == MidiEditStatus::applied);
+    prepared = PreparedMidiClip::prepare(document, first);
+    CHECK(prepared && prepared->eventCount() == 0 && player.publish(prepared));
+    for (unsigned position = 64; position < 24000;)
+    {
+        const auto count = std::min(512u, 24000u - position);
+        render(count);
+        CHECK(!engine.readExternal(note) && player.activeRevision() == initial);
+        position += count;
+    }
+    render(512);
+    CHECK(player.playing() && player.activeRevision() == target(editor).revision);
+    CHECK(engine.readExternal(note) && note.pitch == 60 && note.velocity == 0 && note.sample == 24000);
+    CHECK(!engine.readExternal(note)); // Empty revision emits no replacement onset.
+    player.stop();
+    render(512);
+    CHECK(!engine.readExternal(note));
 }
 
 void oneShotAndTrim()
@@ -713,6 +904,51 @@ void printTimes(const char* label, std::array<double, N>& times)
     std::printf("%s,%.3f,%.3f,%.3f\n", label, total / N, times[(N * 95 + 99) / 100 - 1], times.back());
 }
 
+void benchmarkQuantize(const char* label, std::vector<NoteId> ids, unsigned swing = 0)
+{
+    using Clock = std::chrono::steady_clock;
+    using Micros = std::chrono::duration<double, std::micro>;
+    constexpr unsigned count = 4096, warmup = 16, samples = 64;
+    MidiSource source;
+    for (NoteId id = 1; id <= count; ++id)
+        source.notes.push_back({id, (id - 1) * 12 + 5, 8, 1, 60, 100});
+    auto document = projectWith(std::move(source), 61440);
+    MidiEditService service(document);
+    const MidiEdit operation = QuantizeNotes{std::move(ids), 240, 100, false, swing};
+    std::array<double, samples> editTimes{}, prepareTimes{};
+
+    for (unsigned i = 0; i < warmup + samples; ++i)
+    {
+        const auto expected = target(service);
+        const auto start = Clock::now();
+        const auto edited = service.commit(expected, std::span(&operation, 1));
+        const auto afterEdit = Clock::now();
+        const auto prepared = PreparedMidiClip::prepare(document, first);
+        const auto afterPrepare = Clock::now();
+        CHECK(edited.status == MidiEditStatus::applied && prepared && prepared->eventCount() == count * 2);
+        if (i >= warmup)
+        {
+            editTimes[i - warmup] = Micros(afterEdit - start).count();
+            prepareTimes[i - warmup] = Micros(afterPrepare - afterEdit).count();
+        }
+        CHECK(service.undo().status == MidiEditStatus::applied);
+    }
+
+    const auto expected = target(service);
+    heapOperations = 0;
+    inCallback = true; // Reuse the fixture's C++ heap counter for one untimed control-side sample.
+    const auto edited = service.commit(expected, std::span(&operation, 1));
+    const auto editHeap = heapOperations;
+    const auto prepared = PreparedMidiClip::prepare(document, first);
+    inCallback = false;
+    CHECK(edited.status == MidiEditStatus::applied && prepared);
+    std::printf("%s\n", label);
+    printTimes("quantize validation/commit", editTimes);
+    printTimes("prepare MIDI playback snapshot", prepareTimes);
+    std::printf("C++ heap operations edit/prepare,%u,%u\n", editHeap, heapOperations - editHeap);
+    std::printf("peak RSS MiB,%.2f\n", peakRam());
+}
+
 void benchmark()
 {
     using Clock = std::chrono::steady_clock;
@@ -1004,6 +1240,16 @@ void arrangementBenchmark()
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && juce::String(argv[1]) == "--bench-quantize")
+    {
+        std::puts("measurement,mean_us,p95_us,worst_us");
+        benchmarkQuantize("straight three-note", {2, 401, 4001});
+        benchmarkQuantize("swung three-note", {2, 401, 4001}, 100);
+        std::vector<NoteId> all(4096);
+        std::iota(all.begin(), all.end(), NoteId{1});
+        benchmarkQuantize("swung 4096-note", std::move(all), 100);
+        return 0;
+    }
     if (argc == 2 && juce::String(argv[1]) == "--bench")
     {
         benchmark();
@@ -1018,9 +1264,13 @@ int main(int argc, char** argv)
     arrangementExactBoundary();
     arrangementErrors();
     gesturesAndValidation();
+    adjustUnorderedIds();
+    quantizeSwingArithmetic();
+    quantizeSwingTransaction();
     linkedAndIndependent();
     recordedTake();
     playbackHandoff();
+    deletionReleasesLoopNote();
     oneShotAndTrim();
     boundedHandoff();
     rapidEdits();

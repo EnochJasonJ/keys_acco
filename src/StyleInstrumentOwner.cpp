@@ -217,11 +217,10 @@ void StyleInstrumentOwner::service()
                         return;
                     }
                     const auto& processor = result.lease->processor();
-                    const auto channels = processor.getTotalNumOutputChannels();
-                    if (processor.producesMidi() || processor.getTotalNumInputChannels() != 0 || (channels != 1 && channels != 2))
+                    if (!plugins::supportedInstrumentLayout(processor))
                     {
                         destination.state = "incompatible";
-                        destination.error = "Unsupported instrument layout or MIDI output";
+                        destination.error = "Unsupported instrument layout";
                         return;
                     }
                     try

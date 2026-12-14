@@ -1,80 +1,51 @@
 # Keys engineering handoff
 
-Snapshot date: 2026-11-22. Application version: **0.7.0**. This folder describes the inspected working tree, including local work beyond the Git branch tip.
+This directory is the living engineering reference. Keys is a C++20/JUCE MIDI arranger and developing DAW. The current app version is defined in [CMakeLists.txt](../../CMakeLists.txt). The dated [project state](12-PROJECT-STATE.md) identifies the inspected checkout and capability evidence. [ADR 0001](adr/0001-keys-next-direction.md) records the long-term direction and [ADR 0002](adr/0002-keys-next-preservation-boundaries.md) records the playback and plugin preservation boundaries.
 
-## How to read evidence
+## Reading order
 
-- **VERIFIED (source)** means the identified code or configuration exists in this working tree. It makes no claim about a runtime check.
-- **VERIFIED (execution)** means a command or test was run during this documentation task. Results and scope are in [Testing and benchmarks](06-TESTING-AND-BENCHMARKS.md).
-- **HISTORICAL** means a previous stage report, retained log, or benchmark supplied the evidence.
-- **PLANNED** means the feature or integration is proposed.
-- **UNKNOWN** means evidence is insufficient. Treat it as a verification task.
+For a resumed task or account transfer, start with [Agent continuation](AGENT-CONTINUATION.md) and follow its [maintenance protocol](AGENT-CONTINUATION.md#engineering-rules-and-future-handoffs) when transferring work.
 
-## What Keys does today
+1. Read [AGENTS.md](../../AGENTS.md), [Architecture](01-ARCHITECTURE.md) and [Project state](12-PROJECT-STATE.md).
+2. Read [Known issues](07-KNOWN-ISSUES.md), [Roadmap](08-ROADMAP.md) and [Next steps](13-NEXT-STEPS.md) before choosing work.
+3. Use the [File inventory](09-FILE-INVENTORY.md) to locate code and the relevant subsystem contract. Read the actual implementation, CMake membership and tests.
+4. Use [Testing and benchmarks](06-TESTING-AND-BENCHMARKS.md) for commands and evidence. Read [Decisions](10-DECISIONS.md) before changing a boundary or format and use the [Handoff checklist](11-HANDOFF-CHECKLIST.md) before stopping.
+5. For a feature, use its `specs/` artifacts and the [Spec Kit constitution](../../.specify/memory/constitution.md) when present. At the Phase 00 baseline those files were local working-tree material. Check their Git availability before handing off to a clean checkout.
 
-| Workspace | VERIFIED (source) capability | Entry point |
-|---|---|---|
-| Live Arranger | Select a MIDI input, learn controls, map laptop shortcuts, detect chords, play Drums/Bass accompaniment, select Main A/B/C or sections, record a MIDI take after a one-bar count-in, assign ranges, open/save styles | `src/Main.cpp`, `src/Arranger.cpp` |
-| React Arrange | Legacy transport and style timeline, track arming, record, range/section controls, read-only pitch view | `frontend/src/main.tsx`, `frontend/src/Arrange.tsx` |
-| MIDI Project | Compose with a mouse. Create Bass/Drums tracks and clips, edit notes, link/fork clips, save/open `.keysproject`, preview one clip through an internal instrument | `frontend/src/CompositionView.tsx`, `src/Composition.cpp` |
-| Native fallback | Native Arrange and MIDI Setup, with a read-only legacy piano roll | `src/Main.cpp`, `src/PianoRoll.h` |
+## Source-of-truth map
 
-**VERIFIED (source)** There are two documents in a Web-enabled process: a legacy `StyleTimeline` and a separate composition `ProjectDocument`. The latter is wired to a single-clip desktop preview using `AudioEngine` and `MidiRevisionPlayer`. The hybrid `LaunchScheduler` is exercised in tests. The project does not expose a production Session launcher or multitrack project playback.
-
-**VERIFIED (source)** C++20, CMake ≥3.22, pinned JUCE 8.0.12, React 19.2.3, TypeScript 5.9.3, and Vite 7.3.1. Product/window name and CMake target are respectively **MIDI Arranger** and `MidiArranger`. macOS is the exercised desktop target. Windows/Linux build or runtime support is **UNKNOWN**.
-
-## Where to work
-
-| Path | Contents |
+| Question | Primary reference |
 |---|---|
-| `src/Main.cpp`, `src/Arranger.*`, legacy headers | Desktop lifecycle, style workspace, callbacks, native UI |
-| `src/project/` | Project schema and validation, file I/O, adapter, edit service and take conversion |
-| `src/session/` | Sample-domain hybrid launch fixture |
-| `src/engine/`, `src/editing/` | Render plans, route/voice engine, track transactions, prepared revision playback |
-| `src/Composition*.*` | Production integration of MIDI Project and selected-clip preview |
-| `frontend/` | Embedded React views, bridge clients and build pipeline |
-| `tests/` | Four CTest executables and benchmark entry points |
-| `README.md`, `done.md`, `DESIGN.md` | Legacy usage, historical capabilities, graphite UI design context |
+| What runs, and how is it coupled? | Source and CMake membership, explained in [01 Architecture](01-ARCHITECTURE.md) |
+| Audio, thread ownership and callback contracts | [03 Audio engine](03-AUDIO-ENGINE.md) |
+| Project and style formats, revision and MIDI edit semantics | [04 Project and MIDI](04-PROJECT-AND-MIDI.md) |
+| UI integration and bridge payloads | [05 Frontend and bridge](05-FRONTEND-AND-BRIDGE.md) |
+| Reproduction commands, measurements and run environment | [06 Testing and benchmarks](06-TESTING-AND-BENCHMARKS.md) |
+| Known defects, exposures and qualification gaps | [07 Known issues](07-KNOWN-ISSUES.md) |
+| Product direction and sequencing | [08 Roadmap](08-ROADMAP.md) |
+| Path and target lookup | [09 File inventory](09-FILE-INVENTORY.md) |
+| Accepted decisions, proposed choices and ADR process | [10 Decisions](10-DECISIONS.md) |
+| Git baseline, capability status and acceptance evidence | [12 Project state](12-PROJECT-STATE.md) |
+| SoundCraft pinned research, candidate rankings and provenance | [Phase 01 research](research/soundcraft-phase-01.md) |
+| Keys Next proposed target, module map and Phase 02 contracts | [Phase 02 architecture](architecture/target.md) |
+| Phase 04F production KeysUI, build and acceptance | [Opt-in macOS workspace](architecture/keysui-phase-04f-implementation.md) |
+| Native UI evaluation and migration gates | [Technology and POC](architecture/ui-technology-and-poc.md) · [Backend qualification](architecture/keysui-backend-qualification.md) · [Migration](architecture/migration.md) |
+| macOS-first UI-08 integration and Windows portability gate | [Production integration plan](architecture/keysui-production-integration.md) |
+| Recommended next work and pending approvals | [13 Next steps](13-NEXT-STEPS.md) |
+| Requirements for a specific feature | That feature's approved spec and plan, within repository engineering constraints |
+| Legacy usage and visual language | [README](../../README.md) and [DESIGN.md](../../DESIGN.md) |
 
-**VERIFIED (Git)** The inspected version is a dirty `main` at `515fbf8`, also the tip of the locally known `origin/main`. The WebView, later stage sources and tests include untracked files. A clean checkout of that commit alone will lack them. Preserve the working tree and all local checkpoints. See [Stage history](02-STAGE-HISTORY.md).
+Source inspection establishes presence and wiring. Dated test runs establish the exercised behavior. Record simulated, physical-device and manual evidence explicitly. Assess proposed designs and historical claims against their original revisions and configurations.
 
-## Build and run on macOS
+## Historical and overlapping material
 
-Install Apple Command Line Tools or Xcode, CMake and, for React, Node/npm. The repository README gives Node 20.19+ or 22.12+. The pinned JUCE tarball is fetched by CMake unless provided locally. Run from repository root.
+[02 Stage history](02-STAGE-HISTORY.md) indexes the checkpoints. The records in [docs/audits](../audits/) preserve evidence at each stage, including the independent Stage 5 audit, stability fixes, plugin milestones, Live Arranger Stages 1–4 and the local part-selection correction. [Known issues](07-KNOWN-ISSUES.md) records the current disposition of relevant findings.
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKEYS_WEB_UI=ON
-cmake --build build --parallel
-open "build/MidiArranger_artefacts/Release/MIDI Arranger.app"
-```
+- [Piano roll to Live Arranger](../designs/piano-roll-live-arranger-integration.md) is the in-repository historical design. The [root copy](../../piano-roll-live-arranger-integration.md) duplicates its content with root-relative links. It is retained in the local tree. The [Task 03 audit](../audits/task03-arranger-integration.md) records the first shipped workflow. The [multitrack design](../designs/live-arranger-multitrack-parts.md) and implementation audits supersede it for schema 3 and part controls.
+- The [Stage 6 hosting design](../designs/stage06-plugin-hosting-architecture.md) and [Stage 6C design](../designs/stage06c-multitrack-instrument-engine.md) retain design intent and acceptance criteria. Use source and the dated implementation audits for current target membership, layout and processor ownership. Proposed and undelivered items remain proposals.
+- [done.md](../../done.md) preserves the early legacy milestone. [SDD adoption](../sdd-adoption-report.md), [pilot setup](../sdd-pilot-setup.md) and the [Arranger DAW Experience handoff](../handoffs/arranger-daw-experience-clarification.md) preserve local process and feature history. Use the [feature spec](../../specs/001-arranger-daw-experience/spec.md) for requirements and the current state/next-step files for status.
+- Preserve original audit text and measurement context. Add current interpretation to the canonical pages. When a design is superseded, link the successor here or in the originating document where appropriate.
 
-Use `open "build/MidiArranger_artefacts/Release/MIDI Arranger.app" --args --native-ui` to start the native fallback in that build. For a native-only binary:
+## Build and run
 
-```sh
-cmake -S . -B build-native -DCMAKE_BUILD_TYPE=Release -DKEYS_WEB_UI=OFF
-cmake --build build-native --parallel
-```
-
-For an offline JUCE build add `-DFETCHCONTENT_SOURCE_DIR_JUCE="$JUCE_SRC"` to configure with an extracted JUCE 8.0.12 source tree. The React build still needs npm packages available through its install cache or network.
-
-## Build or develop React
-
-**VERIFIED (source)** CMake normally builds and embeds React. There is no runtime web server. For frontend-only type checking and asset compilation:
-
-```sh
-cd frontend
-npm ci --ignore-scripts --no-audit --no-fund
-KEYS_JUCE_FRONTEND="$JUCE_SRC/modules/juce_gui_extra/native/javascript/index.js" npm run build
-```
-
-The result is in `frontend/dist`. The JUCE runtime supplies the native backend, so a plain browser loading these assets cannot complete project or transport operations. For functional review, launch the embedded app and choose **MIDI Project**. Create a track and clip, draw notes, preview, then save and reopen. Use **Live Arranger** to leave the editor.
-
-## Read and verify in this order
-
-1. [Architecture](01-ARCHITECTURE.md) and [Known issues](07-KNOWN-ISSUES.md) for the boundaries.
-2. [Stage history](02-STAGE-HISTORY.md) and [File inventory](09-FILE-INVENTORY.md) to find implementation and checkpoints.
-3. [Testing and benchmarks](06-TESTING-AND-BENCHMARKS.md) for exact CTest, build and benchmark commands.
-4. [Audio engine](03-AUDIO-ENGINE.md), [Project and MIDI](04-PROJECT-AND-MIDI.md), and [Frontend and bridge](05-FRONTEND-AND-BRIDGE.md) for the relevant subsystem.
-5. [Decisions](10-DECISIONS.md), [Roadmap](08-ROADMAP.md), and [Handoff checklist](11-HANDOFF-CHECKLIST.md) before changing code.
-
-**PLANNED** The next authorized development milestone would be Stage 6, VST3 and macOS Audio Unit hosting. This handoff performs documentation only.
+[Testing and benchmarks](06-TESTING-AND-BENCHMARKS.md) contains the exact desktop, test, frontend and benchmark commands. The normal macOS bundle is `MidiArranger_artefacts/Release/MIDI Arranger.app` under the build directory. Use `--native-ui` for fallback inside the embedded build and `--arranger-parts` for approved experimental qualification. Quit any other Keys instance before launching a different build. The embedded build serves generated assets through JUCE and runs without a Vite development server.

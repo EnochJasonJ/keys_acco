@@ -1,4 +1,5 @@
 #include "MidiRevisionPlayer.h"
+#include "diagnostics/MidiEditTiming.h"
 #include <stdexcept>
 
 namespace keys::editing
@@ -9,6 +10,7 @@ using engine::EventKind;
 
 std::unique_ptr<PreparedMidiClip> PreparedMidiClip::prepare(const ProjectDocument& document, InstanceId id)
 {
+    const EditTimer preparation(EditStage::prepare);
     const auto* instance = document.clips.find(id);
     const auto revision = instance ? document.clips.current(instance->content) : nullptr;
     const auto* midi = revision ? std::get_if<MidiSource>(revision->data.get()) : nullptr;
@@ -46,9 +48,13 @@ std::unique_ptr<PreparedMidiClip> PreparedMidiClip::prepare(const ProjectDocumen
             prepared->events.push_back({static_cast<std::uint32_t>(release - origin), note.id, onset, channel, pitch, 0});
     }
 
-    std::sort(noteIds.begin(), noteIds.end());
-    if (std::adjacent_find(noteIds.begin(), noteIds.end()) != noteIds.end())
-        return {};
+    {
+        const EditTimer timing(EditStage::playbackIds);
+        std::sort(noteIds.begin(), noteIds.end());
+        if (std::adjacent_find(noteIds.begin(), noteIds.end()) != noteIds.end())
+            return {};
+    }
+    const EditTimer sorting(EditStage::playbackSort);
     std::sort(prepared->events.begin(), prepared->events.end(), [](const auto& a, const auto& b)
     {
         if (a.tick != b.tick)
@@ -76,6 +82,7 @@ MidiRevisionPlayer::~MidiRevisionPlayer()
 
 bool MidiRevisionPlayer::publish(std::unique_ptr<PreparedMidiClip>& prepared) noexcept
 {
+    const EditTimer timing(EditStage::publish);
     if (!prepared || prepared->instance != instance || owned >= liveCapacity
         || (prepared->content == publishedContent && prepared->revision->id < publishedRevision))
         return false;

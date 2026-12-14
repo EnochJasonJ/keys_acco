@@ -2,6 +2,7 @@
 
 #include "editing/ProjectTimeline.h"
 #include "plugins/HostedInstrument.h"
+#include "plugins/HostedEffect.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 
 namespace keys
@@ -14,22 +15,33 @@ class ProjectPlayback final : public juce::AudioIODeviceCallback
 {
 public:
     struct Binding { project::TrackId track; plugins::HostedInstrument* instrument; };
+    struct InsertBinding { project::TrackId track; plugins::EffectChain chain; };
     struct Preparation
     {
         std::unique_ptr<ProjectPlayback> playback;
         juce::String error;
-        std::size_t unsupportedPlacements = 0;
+        std::size_t unsupportedPlacements = 0, unsupportedControllers = 0;
     };
 
     static Preparation prepare(const project::ProjectDocument&, unsigned rate, unsigned bpm, unsigned capacity,
-                               std::span<const Binding>);
+                               std::span<const Binding>, std::span<const InsertBinding> = {});
     ~ProjectPlayback() override;
     bool start() noexcept;
     void stop() noexcept;
     bool seek(std::uint32_t tick) noexcept;
     bool setLoop(std::uint32_t begin, std::uint32_t end) noexcept;
     bool clearLoop() noexcept;
-    bool playing() const noexcept { return timeline->playing(); }
+    enum class Status : unsigned { stopped, playing, ended, interrupted, fault };
+    struct Transport
+    {
+        std::uint32_t tick = 0;
+        Status status = Status::stopped;
+        std::uint32_t failedRoutes = 0, overflowRoutes = 0;
+    };
+    Transport transport() const noexcept;
+    bool playing() const noexcept { return transport().status == Status::playing; }
+    std::uint32_t endTick() const noexcept { return timeline->endTick(); }
+    bool hasAudibleNotes() const noexcept;
 
     struct RenderReport
     {
@@ -67,6 +79,7 @@ private:
     ProjectPlayback(std::unique_ptr<editing::ProjectTimeline>, unsigned rate, unsigned bpm, unsigned capacity);
     std::size_t mergeBuiltIn(RenderReport&) noexcept;
     void silence(float*, float*, unsigned) noexcept;
+    void publishTransport(Status, std::uint64_t sample) noexcept;
 
     Playhead playhead;
     std::unique_ptr<editing::ProjectTimeline> timeline;
@@ -79,6 +92,11 @@ private:
     std::array<engine::TimedEvent, engine::AudioEngine::timedCapacity> merged {}, mergeScratch {};
     std::vector<editing::ProjectTimeline::TrackBlock> blocks;
     std::vector<Route> routes;
+    std::vector<InsertBinding> inserts;
+    unsigned drainCapacity = 0, drainRemaining = 0;
+    bool effectsStarted = false;
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::atomic<std::uint64_t> readback {0}, routeFailures {0};
     bool deviceReady = false, interrupted = false, builtInQuarantined = false;
 };
 }

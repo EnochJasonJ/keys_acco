@@ -133,7 +133,8 @@ kbd { font: inherit; font-size: 10px; color: var(--soft); }
 .track-head .track-name { width: 83px; justify-content: flex-start; color: var(--ink); background: transparent; border-color: transparent; font-weight: 650; }
 .track-name .ui-icon { color: var(--track-accent); }
 .track-head[data-armed="true"] { background: var(--rail-selected); }
-.track-head[data-armed="true"] button[aria-pressed="true"] { background: #703d4b; border-color: #b96d7e; color: #fff1f4; }
+.track-head[data-armed="true"] button:not(.track-name)[aria-pressed="true"] { background: #703d4b; border-color: #b96d7e; color: #fff1f4; }
+.track-head .track-name[aria-pressed="true"] { border-color: var(--track-accent); }
 .track-spacer, .lane-spacer { height: var(--dock-gap); }
 .track-spacer { background: var(--panel); }
 .arrange-scroll { flex: 1 1 auto; min-width: 0; overflow-x: auto; overflow-y: hidden; background: var(--canvas); }
@@ -208,3 +209,13 @@ kbd { font: inherit; font-size: 10px; color: var(--soft); }
 .part-inspector input[type="number"], .part-inspector select { width: 100%; min-width: 0; }
 .part-mix { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
 .part-mix button[aria-pressed="true"] { background: var(--focus, #4e5873); }
+
+[data-assigned-part] { --track-accent: #bedcd1; --region: #354d46; --region-cap: #455f56; }
+.track-head[data-assigned-part] .track-name { width: 100%; min-width: 0; }
+.track-head[data-assigned-part] .track-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lanes button.region { display: block; padding: 0; text-align: left; background: var(--region); border-color: var(--region-cap); }
+.lanes .legacy-region span { position: absolute; inset: 0 0 auto; white-space: nowrap; }
+.legacy-override { position: absolute; top: 0; height: 100%; background: var(--canvas); }
+.lanes .legacy-region[data-selected="true"],
+.lanes .assigned-region[data-selected="true"] { border-color: var(--track-accent); }
+.assigned-region span { position: absolute; inset: 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

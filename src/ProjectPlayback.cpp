@@ -14,7 +14,8 @@ ProjectPlayback::ProjectPlayback(std::unique_ptr<editing::ProjectTimeline> sched
 }
 
 ProjectPlayback::Preparation ProjectPlayback::prepare(const ProjectDocument& document, unsigned rate, unsigned bpm,
-                                                        unsigned capacity, std::span<const Binding> bindings)
+                                                        unsigned capacity, std::span<const Binding> bindings,
+                                                        std::span<const InsertBinding> effects)
 {
     auto result = editing::ProjectTimeline::prepare(document, rate, bpm);
     if (!result.timeline)
@@ -44,11 +45,34 @@ ProjectPlayback::Preparation ProjectPlayback::prepare(const ProjectDocument& doc
     options.sampleRate = rate;
     options.blockCapacity = capacity;
     options.hostedSources = layouts;
+    auto playback = std::unique_ptr<ProjectPlayback>(new ProjectPlayback(std::move(result.timeline), rate, bpm, capacity));
+    if (effects.size() > plugins::maxProjectEffects)
+        return {{}, "Too many prepared insert chains"};
+    playback->inserts.assign(effects.begin(), effects.end());
+    std::vector<PreparedTrackInserts> preparedInserts;
+    std::vector<plugins::HostedEffect*> seenEffects;
+    unsigned tail = 0;
+    for (auto& binding : playback->inserts)
+    {
+        if (binding.chain.empty())
+            return {{}, "Empty prepared insert chain"};
+        for (auto* effect : binding.chain.effects())
+        {
+            if (seenEffects.size() == plugins::maxProjectEffects
+                || std::ranges::find(seenEffects, effect) != seenEffects.end() || !effect->matches(rate, capacity)
+                || effect->processor().getPlayHead() != nullptr)
+                return {{}, "Incompatible, excessive or duplicate prepared effects"};
+            seenEffects.push_back(effect);
+        }
+        preparedInserts.push_back({binding.track, &binding.chain, binding.chain.latencySamples()});
+        tail = std::max(tail, binding.chain.tailSamples());
+    }
+    options.trackInserts = preparedInserts;
     auto prepared = RenderPlan::prepare(document, options);
     if (!prepared.plan)
         return {{}, prepared.error};
 
-    auto playback = std::unique_ptr<ProjectPlayback>(new ProjectPlayback(std::move(result.timeline), rate, bpm, capacity));
+    playback->drainCapacity = prepared.plan->latency().outputSamples + tail;
     const auto ids = prepared.plan->trackIds();
     playback->trackCount = ids.size();
     std::copy(ids.begin(), ids.end(), playback->ids.begin());
@@ -69,7 +93,9 @@ ProjectPlayback::Preparation ProjectPlayback::prepare(const ProjectDocument& doc
     for (auto* instrument : playback->instruments)
         if (instrument)
             instrument->processor().setPlayHead(&playback->playhead);
-    return {std::move(playback), {}, result.unsupportedPlacements};
+    for (auto* effect : seenEffects)
+        effect->processor().setPlayHead(&playback->playhead);
+    return {std::move(playback), {}, result.unsupportedPlacements, result.unsupportedControllers};
 }
 
 ProjectPlayback::~ProjectPlayback()
@@ -78,6 +104,32 @@ ProjectPlayback::~ProjectPlayback()
     for (auto* instrument : instruments)
         if (instrument && instrument->processor().getPlayHead() == &playhead)
             instrument->processor().setPlayHead(nullptr);
+    for (const auto& binding : inserts)
+        for (auto* effect : binding.chain.effects())
+            if (effect->processor().getPlayHead() == &playhead)
+                effect->processor().setPlayHead(nullptr);
+}
+
+ProjectPlayback::Transport ProjectPlayback::transport() const noexcept
+{
+    const auto state = readback.load(std::memory_order_acquire);
+    const auto issues = routeFailures.load(std::memory_order_relaxed);
+    return {static_cast<std::uint32_t>(state >> 8), static_cast<Status>(state & 0xff),
+            static_cast<std::uint32_t>(issues), static_cast<std::uint32_t>(issues >> 32)};
+}
+
+void ProjectPlayback::publishTransport(Status status, std::uint64_t sample) noexcept
+{
+    const auto tick = timeline->projectTick(sample);
+    readback.store((std::uint64_t{tick} << 8) | static_cast<unsigned>(status), std::memory_order_release);
+}
+
+bool ProjectPlayback::hasAudibleNotes() const noexcept
+{
+    for (std::size_t i = 0; i < routes.size(); ++i)
+        if (const auto& route = routes[i]; route.audible && (route.builtIn || route.instrument) && timeline->hasNotes(i))
+            return true;
+    return false;
 }
 
 bool ProjectPlayback::start() noexcept
@@ -90,11 +142,15 @@ bool ProjectPlayback::start() noexcept
     for (auto& route : routes)
         route.quarantined = false;
     builtInQuarantined = false;
+    drainRemaining = drainCapacity;
     if (engine.post({EventKind::resume}) != PostResult::accepted)
     {
         stop();
         return false;
     }
+    effectsStarted = !inserts.empty();
+    routeFailures.store(0, std::memory_order_relaxed);
+    publishTransport(Status::playing, timeline->nextChunk(1).projectSample);
     return true;
 }
 
@@ -112,7 +168,15 @@ void ProjectPlayback::stop() noexcept
         }
     engine.requestStop();
     engine.process({nullptr, nullptr, 0});
+    if (effectsStarted)
+    {
+        for (auto& binding : inserts)
+            binding.chain.resetAfterDetach();
+        effectsStarted = false;
+    }
+    drainRemaining = 0;
     interrupted = false;
+    publishTransport(Status::stopped, timeline->nextChunk(1).projectSample);
 }
 
 bool ProjectPlayback::seek(std::uint32_t tick) noexcept
@@ -120,6 +184,7 @@ bool ProjectPlayback::seek(std::uint32_t tick) noexcept
     if (!timeline->seek(tick))
         return false;
     playhead.update(timeline->samplePosition(), false);
+    publishTransport(Status::stopped, timeline->samplePosition());
     return true;
 }
 
@@ -187,12 +252,14 @@ ProjectPlayback::RenderReport ProjectPlayback::render(float* left, float* right,
     {
         auto* outLeft = left ? left + at : nullptr;
         auto* outRight = right ? right + at : nullptr;
-        if (interrupted || (!timeline->playing() && !timeline->needsCleanup()))
+        if (interrupted || (!timeline->playing() && !timeline->needsCleanup() && drainRemaining == 0))
         {
             silence(outLeft, outRight, frames - at);
             break;
         }
-        const auto chunk = timeline->nextChunk(std::min(frames - at, capacity));
+        auto chunk = timeline->nextChunk(std::min(frames - at, capacity));
+        if (!chunk.playing && drainRemaining != 0)
+            chunk.frames = std::min(chunk.frames, drainRemaining);
         const auto result = timeline->render(chunk.frames, blocks);
         report.clockLimit |= result == editing::ProjectTimeline::RenderResult::clockLimit;
         playhead.update(chunk.projectSample, chunk.playing);
@@ -231,12 +298,30 @@ ProjectPlayback::RenderReport ProjectPlayback::render(float* left, float* right,
             }
         }
         const auto count = mergeBuiltIn(report);
-        const auto mixed = engine.process({outLeft, outRight, chunk.frames, {}, std::span(sources).first(trackCount)},
+        const auto mixed = engine.process({outLeft, outRight, chunk.frames, {}, std::span(sources).first(trackCount), {},
+                                            &report.failedRoutes},
                                            std::span(merged).first(count));
         if (mixed != ProcessResult::ok)
             report.engineRejected = true;
         at += chunk.frames;
+        if (!chunk.playing)
+            drainRemaining -= std::min(drainRemaining, chunk.frames);
     }
+    if (report.builtInOverflow)
+        for (const auto& route : routes)
+            if (route.builtIn)
+                report.overflowRoutes |= std::uint32_t{1} << route.dense;
+    if (report.failedRoutes || report.overflowRoutes)
+        routeFailures.fetch_or((std::uint64_t{report.overflowRoutes} << 32) | report.failedRoutes, std::memory_order_relaxed);
+    if (report.engineRejected || report.clockLimit)
+    {
+        timeline->stop();
+        interrupted = true;
+        publishTransport(Status::fault, timeline->nextChunk(1).projectSample);
+    }
+    else if (!interrupted)
+        publishTransport(timeline->playing() || drainRemaining != 0 ? Status::playing : Status::ended,
+                         timeline->nextChunk(1).projectSample);
     return report;
 }
 
@@ -257,6 +342,7 @@ void ProjectPlayback::audioDeviceStopped()
     interrupted = true;
     timeline->stop();
     playhead.update(timeline->nextChunk(1).projectSample, false);
+    publishTransport(Status::interrupted, timeline->nextChunk(1).projectSample);
 }
 
 void ProjectPlayback::audioDeviceIOCallbackWithContext(const float* const*, int, float* const* out,
@@ -267,10 +353,19 @@ void ProjectPlayback::audioDeviceIOCallbackWithContext(const float* const*, int,
         return;
     auto* left = channels > 0 ? out[0] : nullptr;
     auto* right = channels > 1 ? out[1] : nullptr;
-    if (deviceReady)
+    if (deviceReady && static_cast<unsigned>(frames) <= capacity)
         render(left, right, static_cast<unsigned>(frames));
     else
+    {
         silence(left, right, static_cast<unsigned>(frames));
+        if (deviceReady)
+        {
+            timeline->stop();
+            interrupted = true;
+            deviceReady = false;
+            publishTransport(Status::fault, timeline->nextChunk(1).projectSample);
+        }
+    }
     for (int i = 2; i < channels; ++i)
         if (out[i]) std::fill_n(out[i], frames, 0.0f);
 }

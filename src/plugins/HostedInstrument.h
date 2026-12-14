@@ -13,12 +13,22 @@ class HostedInstrument
 public:
     HostedInstrument(std::unique_ptr<PreparedPlugin> prepared, unsigned rate, unsigned frames)
         : lease(std::move(prepared)), sampleRate(rate), capacity(frames),
-          channels(lease->processor().getTotalNumOutputChannels()), scratch(channels, static_cast<int>(frames))
+          channels(lease->processor().getTotalNumOutputChannels()), discardsMidiOutput(processor().producesMidi()), scratch(channels, static_cast<int>(frames))
     {
         // Each accepted note contributes at most an attack and one eventual release.
         // Source cleanup also reserves up to 16 short channel messages per boundary
         // with active notes. JUCE stores a six-byte header per message.
         midi.ensureSize(64 * 1024);
+        if (discardsMidiOutput)
+        {
+            // JUCE's AU wrapper swaps the caller's storage with its incoming
+            // MIDI buffer. Reserve both stores while detached.
+            pluginMidi.ensureSize(128 * 1024);
+            scratch.clear();
+            processor().processBlock(scratch, pluginMidi);
+            pluginMidi.clear();
+            pluginMidi.ensureSize(128 * 1024);
+        }
     }
 
     juce::AudioPluginInstance& processor() noexcept { return lease->processor(); }
@@ -45,13 +55,13 @@ public:
     }
 
     bool matches(unsigned rate, unsigned frames) const noexcept { return rate == sampleRate && frames == capacity; }
-    unsigned outputChannels() const noexcept { return static_cast<unsigned>(channels); }
+    unsigned outputChannels() const noexcept { return static_cast<unsigned>(std::min(channels, 2)); }
     engine::HostedSourceBlock sourceBlock(project::TrackId track, unsigned frames) const noexcept
     {
         if (frames == 0 || frames > capacity)
             return {};
         return {track, {scratch.getReadPointer(0), frames},
-                channels == 2 ? std::span<const float>(scratch.getReadPointer(1), frames) : std::span<const float>{}};
+                channels >= 2 ? std::span<const float>(scratch.getReadPointer(1), frames) : std::span<const float>{}};
     }
     unsigned maximumFrames() const noexcept { return capacity; }
 
@@ -62,7 +72,7 @@ public:
         for (int i = 0; i < frames; ++i)
         {
             if (left) left[i] = scratch.getSample(0, i) * gain;
-            if (right) right[i] = scratch.getSample(channels - 1, i) * gain;
+            if (right) right[i] = scratch.getSample(outputChannels() - 1, i) * gain;
         }
         return !block.overflow;
     }
@@ -169,7 +179,19 @@ private:
         scratch.clear(0, frames);
         // The pinned JUCE AudioBuffer uses inline pointer storage for mono/stereo views.
         juce::AudioBuffer<float> view(scratch.getArrayOfWritePointers(), channels, frames);
-        try { processor().processBlock(view, messages); }
+        try
+        {
+            if (discardsMidiOutput)
+            {
+                pluginMidi.clear();
+                pluginMidi.addEvents(messages, 0, frames, 0);
+                processor().processBlock(view, pluginMidi);
+            }
+            else
+                processor().processBlock(view, messages);
+            for (int channel = 2; channel < channels; ++channel)
+                view.addFrom(channel % 2, 0, view, channel, 0, frames);
+        }
         catch (...) { failed.store(true, std::memory_order_relaxed); }
         return !playbackFailed();
     }
@@ -177,8 +199,9 @@ private:
     std::unique_ptr<PreparedPlugin> lease;
     const unsigned sampleRate, capacity;
     const int channels;
+    const bool discardsMidiOutput;
     juce::AudioBuffer<float> scratch;
-    juce::MidiBuffer midi;
+    juce::MidiBuffer midi, pluginMidi;
     std::array<std::array<std::uint32_t, 128>, 16> held {};
     std::uint64_t heldCount = 0;
     std::uint64_t generation = 0;

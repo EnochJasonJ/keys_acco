@@ -87,12 +87,17 @@ export interface StyleBar {
   bass: number;
   recordedTracks: number;
 }
+export type TimelinePart = { id: number; section: Section; name: string; instrument: string; length: number; repeat: boolean };
+
 export interface Project {
   revision: number;
   style: {
     version: 2;
     bars: StyleBar[];
     notes: Note[];
+    parts: TimelinePart[];
+    legacyIds: Record<Section, readonly [number, number]>;
+    styleEpoch: number;
     sections: Record<SectionLabel, Range>;
   };
 }
@@ -122,11 +127,20 @@ export type Edit =
 
 function isProject(value: unknown): value is Project {
   if (!record(value) || !Number.isInteger(value.revision) || !record(value.style)) return false;
-  const { version: schema, bars, notes, sections: ranges } = value.style;
+  const { version: schema, bars, notes, parts, legacyIds, styleEpoch, sections: ranges } = value.style;
   return schema === 2 && Array.isArray(bars) && bars.length >= 1 && bars.length <= 64
     && bars.every(bar => record(bar) && ['kick', 'snare', 'hat', 'bass', 'recordedTracks']
       .every(key => Number.isInteger(bar[key])))
     && Array.isArray(notes) && notes.every(note => Array.isArray(note) && note.length === 5 && note.every(Number.isInteger))
+    && Number.isSafeInteger(styleEpoch) && record(legacyIds) && sections.every(section => {
+      const ids = legacyIds[section];
+      return Array.isArray(ids) && ids.length === 2 && ids.every(Number.isSafeInteger);
+    })
+    && Array.isArray(parts) && parts.every(part => record(part)
+      && Number.isInteger(part.id) && isSection(part.section) && typeof part.name === 'string'
+      && typeof part.instrument === 'string'
+      && typeof part.length === 'number' && Number.isInteger(part.length) && part.length > 0
+      && typeof part.repeat === 'boolean')
     && record(ranges) && Object.values(sectionLabels).every(label => {
       const range = ranges[label];
       return Array.isArray(range) && range.length === 2 && range.every(Number.isInteger);

@@ -13,6 +13,9 @@
 #endif
 #endif
 #include <deque>
+#if KEYS_BUILD_KEYSUI
+#include "keysui/Workspace.h"
+#endif
 #if KEYS_WEB_UI
 #include "WebTransport.h"
 #include "Composition.h"
@@ -314,6 +317,17 @@ public:
         {
             return plugins().descriptionFor(format, identifier);
         });
+        composition.setEffectLookup([this](const auto& format, const auto& identifier)
+        {
+            return plugins().descriptionFor(format, identifier, false);
+        });
+        composition.setInstrumentCatalogue([this](bool scan)
+        {
+            auto& registry = plugins();
+            if (scan)
+                registry.startScan();
+            return registry.status();
+        });
 #endif
         composition.setStyleAssignment([this](const auto& request, const auto* snapshot)
         {
@@ -350,37 +364,58 @@ public:
         setLookAndFeel(nullptr);
     }
 
-    void requestQuit()
+    void requestQuit(std::function<void()> cancelled = {})
     {
         if (quitting || styleChooser || styleDecisionPending)
+        {
+            if (cancelled)
+                cancelled();
             return;
+        }
         if (take)
         {
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon,
                 "Recording in progress", "Stop recording before closing Keys.", "OK", this);
+            if (cancelled)
+                cancelled();
             return;
         }
         quitting = true;
-        confirmStyleChanges([this](bool approved)
+        confirmStyleChanges([this, cancelled = std::move(cancelled)](bool approved)
         {
             if (!approved)
             {
                 quitting = false;
+                if (cancelled)
+                    cancelled();
                 return;
             }
 #if KEYS_WEB_UI
-            composition.requestQuit(*this, [this](bool close)
+            composition.requestQuit(*this, [this, cancelled](bool close)
             {
                 if (close)
                     juce::JUCEApplicationBase::quit();
                 else
+                {
                     quitting = false;
+                    if (cancelled)
+                        cancelled();
+                }
             });
 #else
             juce::JUCEApplicationBase::quit();
 #endif
         });
     }
+
+#if KEYS_BUILD_KEYSUI
+    keys::Composition& midiProject() noexcept { return composition; }
+    keys::ui::AudioTelemetry previewTelemetry() const noexcept
+    {
+        const auto config = deviceRender.configuration();
+        return {audio.getCpuUsage(), config.rate, config.frames};
+    }
+#endif
 
     void paint(juce::Graphics& g) override
     {
@@ -644,7 +679,7 @@ private:
     {
         if (type == "getArrangement")
         {
-            auto reply = keys::transportResult(true, {}, browser.arrangement(encodeLegacyStyle(style)));
+            auto reply = keys::transportResult(true, {}, browser.arrangement(webStyle()));
             reply.getDynamicObject()->setProperty("editor", browser.initialEditor(webEditorState()));
             return reply;
         }
@@ -678,7 +713,6 @@ private:
         }
         else if (type == "selectSection")
         {
-            constexpr std::array sectionIds { "MAIN_A", "MAIN_B", "INTRO", "FILL", "ENDING", "MAIN_C", "BREAK" };
             const auto value = request.getProperty("section", {}).toString();
             const auto found = std::find_if(sectionIds.begin(), sectionIds.end(), [&](auto id) { return value == id; });
             if (found == sectionIds.end())
@@ -1237,7 +1271,7 @@ private:
 #if KEYS_WEB_UI
         if (webTransport != nullptr)
             webTransport->emitEventIfBrowserIsVisible(keys::arrangementEvent,
-                webTransport->arrangement(encodeLegacyStyle(style)));
+                webTransport->arrangement(webStyle()));
 #endif
     }
 
@@ -1430,6 +1464,9 @@ private:
                 return false;
             }
             styleModified();
+#if KEYS_WEB_UI
+            ++styleEpoch;
+#endif
             populateBarSelectors();
             publishWebArrangement();
         }
@@ -1477,20 +1514,59 @@ private:
     }
 
 #if KEYS_WEB_UI
+    static constexpr std::array sectionIds { "MAIN_A", "MAIN_B", "INTRO", "FILL", "ENDING", "MAIN_C", "BREAK" };
+
+    static juce::String partInstrumentName(const StylePart& part)
+    {
+        return part.instrument == PartInstrument::hosted ? juce::String(part.pluginName) + " · " + juce::String(part.format)
+            : part.instrument == PartInstrument::drums ? "Built-in Drums" : "Built-in Bass";
+    }
+
+    juce::var webStyle() const
+    {
+        auto result = encodeLegacyStyle(style);
+        juce::Array<juce::var> parts;
+        juce::var legacyIds(new juce::DynamicObject);
+        for (unsigned section = 0; section < sectionCount; ++section)
+        {
+            juce::Array<juce::var> ids;
+            for (unsigned lane = 0; lane < trackCount; ++lane)
+                ids.add(static_cast<int>(keys::style::Parts::legacyId(section, lane)));
+            legacyIds.getDynamicObject()->setProperty(sectionIds[section], std::move(ids));
+            for (const auto& part : style.parts.sections[section])
+            {
+                juce::var row(new juce::DynamicObject);
+                auto* fields = row.getDynamicObject();
+                const auto id = static_cast<std::uint32_t>(part.id);
+                fields->setProperty("id", juce::int64(id));
+                fields->setProperty("section", sectionIds[section]);
+                fields->setProperty("name", juce::String(part.name));
+                fields->setProperty("instrument", partInstrumentName(part));
+                fields->setProperty("length", juce::int64(part.length));
+                fields->setProperty("repeat", part.repeat);
+                parts.add(std::move(row));
+            }
+        }
+        result.getDynamicObject()->setProperty("parts", std::move(parts));
+        result.getDynamicObject()->setProperty("legacyIds", std::move(legacyIds));
+        result.getDynamicObject()->setProperty("styleEpoch", styleEpoch);
+        return result;
+    }
+
     juce::Array<juce::var> partRows(unsigned section) const
     {
         juce::Array<juce::var> rows;
         const auto& entries = style.parts.sections[section];
-        const auto add = [&](PartId id, const StylePart* part, unsigned lane)
+        const auto add = [&](PartId id, const StylePart* part, int lane)
         {
             const auto mix = part ? part->mixer : style.parts.legacyMix[section][lane].value_or(StylePartMixer{});
             auto row = juce::var(new juce::DynamicObject);
             auto* object = row.getDynamicObject();
             object->setProperty("id", juce::int64(static_cast<std::uint32_t>(id)));
             object->setProperty("name", part ? juce::String(part->name) : lane == drumsTrack ? "Drums" : "Bass");
-            object->setProperty("instrument", !part ? (lane == drumsTrack ? "Built-in Drums" : "Built-in Bass")
-                : part->instrument == PartInstrument::hosted ? juce::String(part->pluginName) + " · " + juce::String(part->format)
-                : part->instrument == PartInstrument::drums ? "Built-in Drums" : "Built-in Bass");
+            object->setProperty("instrument", part ? partInstrumentName(*part) : lane == drumsTrack ? "Built-in Drums" : "Built-in Bass");
+            if (lane >= 0)
+                object->setProperty("legacyLane", lane);
             object->setProperty("hosted", part && part->instrument == PartInstrument::hosted);
             object->setProperty("removable", part != nullptr);
             object->setProperty("gain", mix.gain);
@@ -1510,7 +1586,7 @@ private:
         }
         for (const auto& part : entries)
             if (static_cast<unsigned>(part.id) > keys::style::Parts::reserved)
-                add(part.id, &part, 0);
+                add(part.id, &part, -1);
         return rows;
     }
 
@@ -1530,6 +1606,7 @@ private:
 #endif
             auto* object = value.getDynamicObject();
             object->setProperty("styleGeneration", styleGeneration);
+            object->setProperty("styleEpoch", styleEpoch);
             object->setProperty("rows", partRows(section));
             object->setProperty("canUndo", assignmentHistory.has_value() && assignmentApplied);
             object->setProperty("canRedo", assignmentHistory.has_value() && !assignmentApplied);
@@ -1612,11 +1689,16 @@ private:
         }
         if (take || live.isPlaying())
             return failure("Stop Live Arranger before changing parts");
+        const bool removing = operation == "remove" || operation == "restore";
+        if (removing && section != targetSection.getSelectedId() - 1)
+            return failure("The selected arranger section changed. Select the part again.");
         auto candidate = style;
-        if (operation == "remove")
+        if (removing)
         {
             keys::project::ArrangerPartEdits edits(candidate);
-            const auto result = edits.remove(static_cast<Section>(section), target);
+            using Removal = keys::project::ArrangerPartEdits::Removal;
+            const auto action = operation == "restore" ? Removal::legacyOverride : Removal::addedPart;
+            const auto result = edits.remove(static_cast<Section>(section), target, action);
             if (result.failed()) return failure(result.getErrorMessage());
         }
         else if (operation == "policy" && found != entries.end())
@@ -1631,7 +1713,7 @@ private:
             else return failure("Invalid playback policy");
         }
         else return failure("Unknown part action");
-        if (const auto result = installPartChange(std::move(candidate), operation == "remove" ? target : PartId{}); result.failed())
+        if (const auto result = installPartChange(std::move(candidate), removing ? target : PartId{}); result.failed())
             return failure(result.getErrorMessage());
         return status();
     }
@@ -2375,6 +2457,7 @@ private:
     juce::String styleSaveError;
     juce::int64 styleGeneration = 0;
 #if KEYS_WEB_UI
+    juce::int64 styleEpoch = 0;
     std::optional<StyleTimeline> assignmentHistory;
     bool assignmentApplied = false;
     int assignmentSection = mainASection;
@@ -2459,13 +2542,65 @@ private:
 class MainWindow final : public juce::DocumentWindow
 {
 public:
-    MainWindow(bool openReact, bool enhancedParts) : DocumentWindow("MIDI Arranger", juce::Colour(0xff27282b), allButtons)
+    MainWindow(bool openReact, bool enhancedParts, const juce::StringArray& options)
+        : DocumentWindow("MIDI Arranger", juce::Colour(0xff27282b), allButtons)
     {
         setUsingNativeTitleBar(true);
         setContentOwned(new MainView(enhancedParts), true);
         setResizable(true, false);
         setResizeLimits(850, 630, 2000, 1400);
         centreWithSize(getWidth(), getHeight());
+#if KEYS_BUILD_KEYSUI
+        if (options.contains("--keysui") && !options.contains("--native-ui"))
+        {
+            juce::File project;
+            keys::ui::WorkspaceOptions nativeOptions;
+            nativeOptions.metrics = options.contains("--keysui-metrics");
+            nativeOptions.replayEdits = options.contains("--keysui-replay-edits");
+            nativeOptions.arrangement = options.contains("--keysui-arrangement");
+            nativeOptions.replayPlacements = options.contains("--keysui-replay-placement");
+            nativeOptions.replayArrangement = nativeOptions.replayPlacements || options.contains("--keysui-replay-arrangement");
+            nativeOptions.replay = nativeOptions.replayEdits || nativeOptions.replayArrangement || options.contains("--keysui-replay");
+            for (const auto& option : options)
+            {
+                if (option.startsWith("--keys-project="))
+                    project = juce::File::getCurrentWorkingDirectory().getChildFile(option.fromFirstOccurrenceOf("=", false, false));
+                if (option.startsWith("--keysui-capture="))
+                    nativeOptions.capture = option.fromFirstOccurrenceOf("=", false, false).toStdString();
+            }
+            if (nativeOptions.metrics || nativeOptions.replay)
+                std::setvbuf(stdout, nullptr, _IOLBF, 0);
+            auto& main = *static_cast<MainView*>(getContentComponent());
+            auto& composition = main.midiProject();
+            composition.setBridgeStatePublishing(false);
+            const auto openStarted = juce::Time::getMillisecondCounterHiRes();
+            const auto opened = project == juce::File{} ? juce::Result::ok() : composition.openFrom(project);
+            if (nativeOptions.metrics || nativeOptions.replayArrangement)
+                std::printf("keysui_project_open_ms=%.4f opened=%d\n",
+                            juce::Time::getMillisecondCounterHiRes() - openStarted, opened.wasOk());
+            try
+            {
+                nativeWorkspace = std::make_unique<keys::ui::Workspace>(composition,
+                    [this] { closeButtonPressed(); },
+                    [this] { returnToReact(); },
+                    [&main] { return main.previewTelemetry(); }, std::move(nativeOptions));
+                if (opened.failed())
+                    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                        "Could not open MIDI project", opened.getErrorMessage());
+                return;
+            }
+            catch (const std::exception& error)
+            {
+                composition.setBridgeStatePublishing(true);
+                std::fprintf(stderr, "KeysUI could not start: %s\n", error.what());
+                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                    "KeysUI could not start", juce::String::fromUTF8(error.what()));
+                openReact = true;
+            }
+        }
+#else
+        juce::ignoreUnused(options);
+#endif
         setVisible(true);
         getContentComponent()->grabKeyboardFocus();
 #if KEYS_WEB_UI
@@ -2483,7 +2618,37 @@ public:
             view->resetPressedShortcuts();
     }
 
+    void requestApplicationQuit()
+    {
+        auto& main = *static_cast<MainView*>(getContentComponent());
+#if KEYS_BUILD_KEYSUI
+        if (nativeWorkspace)
+        {
+            if (main.midiProject().workspaceSnapshot().dirty)
+                setVisible(true);
+            main.requestQuit([this] { if (nativeWorkspace) setVisible(false); });
+            return;
+        }
+#endif
+        main.requestQuit();
+    }
+
     void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
+#if KEYS_BUILD_KEYSUI
+private:
+    void returnToReact()
+    {
+        auto& view = *static_cast<MainView*>(getContentComponent());
+        view.midiProject().stop();
+        nativeWorkspace.reset();
+        view.midiProject().setBridgeStatePublishing(true);
+        setVisible(true);
+        toFront(true);
+        view.setWebTransportEnabled(true);
+    }
+
+    std::unique_ptr<keys::ui::Workspace> nativeWorkspace;
+#endif
 };
 
 class ArrangerApplication final : public juce::JUCEApplication
@@ -2494,13 +2659,18 @@ public:
     bool moreThanOneInstanceAllowed() override { return false; }
     void initialise(const juce::String& arguments) override
     {
-        const auto options = juce::StringArray::fromTokens(arguments, true);
-        window = std::make_unique<MainWindow>(!options.contains("--native-ui"), options.contains("--arranger-parts"));
+        juce::ignoreUnused(arguments);
+        const auto options = getCommandLineParameterArray();
+        const auto start = juce::Time::getMillisecondCounterHiRes();
+        window = std::make_unique<MainWindow>(!options.contains("--native-ui"), options.contains("--arranger-parts"), options);
+        if (options.contains("--keysui-metrics") || options.contains("--keysui-replay") || options.contains("--keysui-replay-edits")
+            || options.contains("--keysui-replay-arrangement") || options.contains("--keysui-replay-placement"))
+            std::printf("keys_application_init_ms=%.4f\n", juce::Time::getMillisecondCounterHiRes() - start);
     }
     void systemRequestedQuit() override
     {
         if (window)
-            static_cast<MainView*>(window->getContentComponent())->requestQuit();
+            window->requestApplicationQuit();
         else
             quit();
     }

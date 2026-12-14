@@ -3,6 +3,15 @@
 #include <cmath>
 #include <deque>
 #include <stdexcept>
+#if KEYS_PLUGIN_INSTANTIATION_TRACE
+#include <cstdio>
+#define KEYS_TRACE_PLUGIN_STAGE(s) do { \
+    std::fprintf(stderr, "loader_stage=" s " monotonic_ms=%.3f\n", juce::Time::getMillisecondCounterHiRes()); \
+    std::fflush(stderr); \
+} while (false)
+#else
+#define KEYS_TRACE_PLUGIN_STAGE(s) do {} while (false)
+#endif
 
 namespace keys::plugins
 {
@@ -17,7 +26,9 @@ PreparedPlugin::PreparedPlugin(std::unique_ptr<juce::AudioPluginInstance> proces
     try
     {
         instance->setRateAndBufferSizeDetails(rate, frames);
+        KEYS_TRACE_PLUGIN_STAGE("prepare_begin");
         instance->prepareToPlay(rate, frames);
+        KEYS_TRACE_PLUGIN_STAGE("prepare_return");
     }
     catch (...)
     {
@@ -74,13 +85,23 @@ static void loadPluginNow(PluginLoadRequest request, std::function<void(PluginLo
         completion({PluginLoadStatus::preparationFailed, "Select a software instrument", {}});
         return;
     }
+    if (request.effectOnly && request.installed->isInstrument)
+    {
+        completion({PluginLoadStatus::preparationFailed, "Select a stereo audio effect", {}});
+        return;
+    }
     auto manager = std::make_shared<juce::AudioPluginFormatManager>();
     juce::addDefaultFormatsToManager(*manager);
     const auto description = *request.installed;
+    KEYS_TRACE_PLUGIN_STAGE("instantiate_begin");
     manager->createPluginInstanceAsync(description, rate, frames,
         [manager, rate, frames, request = std::move(request), completion = std::move(completion)]
         (std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& error)
         {
+            if (instance)
+                KEYS_TRACE_PLUGIN_STAGE("instantiate_return");
+            else
+                KEYS_TRACE_PLUGIN_STAGE("instantiate_failed");
             if (instance && request.instrumentOnly)
             {
                 try
@@ -101,7 +122,7 @@ static void loadPluginNow(PluginLoadRequest request, std::function<void(PluginLo
                                 break;
                             }
                         }
-                    if (!compatible)
+                    if (!compatible && !(instance->acceptsMidi() && supportedInstrumentLayout(*instance)))
                     {
                         completion({PluginLoadStatus::preparationFailed, "Instrument requires an unsupported MIDI or bus layout", {}});
                         return;
@@ -112,6 +133,43 @@ static void loadPluginNow(PluginLoadRequest request, std::function<void(PluginLo
                     completion({PluginLoadStatus::preparationFailed, "Instrument state or layout could not be restored", {}});
                     return;
                 }
+            }
+            if (instance && request.effectOnly)
+            {
+                KEYS_TRACE_PLUGIN_STAGE("effect_layout_begin");
+                try
+                {
+                    if (!request.state.isEmpty())
+                        instance->setStateInformation(request.state.getData(), static_cast<int>(request.state.getSize()));
+                    auto layout = instance->getBusesLayout();
+#if KEYS_PLUGIN_INSTANTIATION_TRACE
+                    std::fprintf(stderr, "effect_io midi_in=%d midi_out=%d input_buses=%d output_buses=%d\n",
+                                 instance->acceptsMidi(), instance->producesMidi(),
+                                 layout.inputBuses.size(), layout.outputBuses.size());
+#endif
+                    for (auto& bus : layout.inputBuses) bus = juce::AudioChannelSet::disabled();
+                    for (auto& bus : layout.outputBuses) bus = juce::AudioChannelSet::disabled();
+                    const auto stereo = juce::AudioChannelSet::stereo();
+                    if (instance->acceptsMidi() || instance->producesMidi() || layout.inputBuses.isEmpty()
+                        || layout.outputBuses.isEmpty())
+                    {
+                        completion({PluginLoadStatus::preparationFailed, "Effect requires unsupported audio or MIDI I/O", {}});
+                        return;
+                    }
+                    layout.inputBuses.set(0, stereo);
+                    layout.outputBuses.set(0, stereo);
+                    if (layout != instance->getBusesLayout() && !instance->setBusesLayout(layout))
+                    {
+                        completion({PluginLoadStatus::preparationFailed, "Effect does not support stereo I/O without sidechains", {}});
+                        return;
+                    }
+                }
+                catch (...)
+                {
+                    completion({PluginLoadStatus::preparationFailed, "Effect state or layout could not be restored", {}});
+                    return;
+                }
+                KEYS_TRACE_PLUGIN_STAGE("effect_layout_return");
             }
             completion(prepareCreatedPlugin(std::move(instance), error, rate, frames, manager));
         });

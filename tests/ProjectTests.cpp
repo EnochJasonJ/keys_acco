@@ -332,7 +332,9 @@ void testArrangerParts()
     CHECK(int(encodeStyle(StyleTimeline::starter())["version"]) == 2);
     auto timeline = StyleTimeline::starter();
     timeline.assignments[mainBSection] = timeline.assignments[mainASection];
+    const auto legacyData = encodeLegacyStyle(timeline);
     ArrangerPartEdits edits(timeline);
+    using Removal = ArrangerPartEdits::Removal;
 
     ProjectDocument project;
     project.master = BusId{1};
@@ -376,11 +378,21 @@ void testArrangerParts()
     CHECK(first != second && timeline.parts.states[0].bytes[7] == 'A' && timeline.parts.states[1].bytes[0] == 'B');
     CHECK(edits.assign(mainBSection, b, first).failed());
     const auto legacyDrums = style::Parts::legacyId(mainBSection, drumsTrack);
+    const auto legacyBass = style::Parts::legacyId(mainBSection, bassTrack);
     CHECK(edits.assign(mainBSection, b, legacyDrums).wasOk());
     CHECK(mainA.size() == 2 && timeline.parts.sections[mainBSection][0].id == legacyDrums);
-    CHECK(edits.remove(mainBSection, legacyDrums).wasOk() && timeline.parts.sections[mainBSection].empty());
-    CHECK(edits.undo() && timeline.parts.sections[mainBSection].size() == 1);
+    const auto assigned = timeline.parts;
+    CHECK(edits.remove(mainBSection, legacyBass, Removal::legacyOverride).failed());
+    CHECK(edits.remove(mainBSection, legacyDrums, Removal::addedPart).failed());
+    CHECK(edits.remove(mainASection, legacyDrums, Removal::legacyOverride).failed());
+    CHECK(edits.remove(mainASection, first, Removal::legacyOverride).failed());
+    CHECK(edits.remove(mainBSection, first, Removal::addedPart).failed());
+    CHECK(timeline.parts == assigned);
+    CHECK(edits.remove(mainBSection, legacyDrums, Removal::legacyOverride).wasOk()
+        && timeline.parts.sections[mainBSection].empty() && mainA.size() == 2);
+    CHECK(edits.undo() && timeline.parts == assigned);
     CHECK(edits.redo() && timeline.parts.sections[mainBSection].empty());
+    CHECK(juce::JSON::toString(encodeLegacyStyle(timeline)) == juce::JSON::toString(legacyData));
 
     const auto firstMix = mainA.front().mixer;
     b.part.name = "Replacement";
@@ -389,7 +401,7 @@ void testArrangerParts()
     CHECK(mainA.front().id == first && mainA.front().mixer == firstMix && mainA.back().id == second);
     CHECK(edits.undo() && mainA.front().name == "Diva");
     CHECK(edits.redo() && mainA.front().name == "Replacement");
-    CHECK(edits.remove(mainASection, second).wasOk());
+    CHECK(edits.remove(mainASection, second, Removal::addedPart).wasOk());
     CHECK(edits.undo() && mainA.back().id == second);
     CHECK(edits.redo() && mainA.size() == 1);
     CHECK(edits.assign(mainASection, a).wasOk());

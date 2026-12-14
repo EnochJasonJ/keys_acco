@@ -38,7 +38,7 @@ ProjectTimeline::Preparation ProjectTimeline::prepare(const ProjectDocument& doc
         return std::tie(a->track, a->start, a->id) < std::tie(b->track, b->start, b->id);
     });
 
-    std::size_t eventCount = 0, unsupported = 0;
+    std::size_t eventCount = 0, unsupported = 0, controllers = 0;
     std::uint32_t previousEnd = 0;
     for (const auto* placement : placements)
     {
@@ -50,6 +50,7 @@ ProjectTimeline::Preparation ProjectTimeline::prepare(const ProjectDocument& doc
             ++unsupported;
             continue;
         }
+        controllers += !midi->events.empty();
         const auto end = std::uint64_t(placement->start) + instance->length;
         if (end > std::numeric_limits<std::uint32_t>::max())
             return {{}, "Arrangement placement end exceeds the supported tick range"};
@@ -71,7 +72,9 @@ ProjectTimeline::Preparation ProjectTimeline::prepare(const ProjectDocument& doc
         if (clip->events.size() + 2 > maxPreparedEvents - eventCount)
             return {{}, "Arrangement exceeds the prepared event limit"};
 
-        auto& entries = timeline->tracks.back().events;
+        auto& route = timeline->tracks.back();
+        route.hasNotes |= !clip->events.empty();
+        auto& entries = route.events;
         const auto start = placement->start;
         const auto track = placement->track;
         entries.push_back({start, start, {EventKind::replaceClip, track, 0, 1}});
@@ -84,13 +87,20 @@ ProjectTimeline::Preparation ProjectTimeline::prepare(const ProjectDocument& doc
         timeline->length = std::max(timeline->length, previousEnd);
         eventCount += clip->events.size() + 2;
     }
-    return {std::move(timeline), {}, unsupported};
+    return {std::move(timeline), {}, unsupported, controllers};
 }
 
 std::uint64_t ProjectTimeline::sampleAtTick(std::uint64_t tick) const noexcept
 {
     return tick / ticksPerMinute * samplesPerMinute
         + (tick % ticksPerMinute * samplesPerMinute + ticksPerMinute - 1) / ticksPerMinute;
+}
+
+std::uint32_t ProjectTimeline::projectTick(std::uint64_t projectSample) const noexcept
+{
+    return static_cast<std::uint32_t>(std::min(std::uint64_t{length},
+        projectSample / samplesPerMinute * ticksPerMinute
+        + (projectSample % samplesPerMinute) * ticksPerMinute / samplesPerMinute));
 }
 
 void ProjectTimeline::locate(std::uint32_t tick) noexcept
